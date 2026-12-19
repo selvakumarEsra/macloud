@@ -1,0 +1,104 @@
+# =============================================================================
+# Build an arm64 image in GitHub Actions → push to GHCR → deploy on Coolify.
+# Copy to .github/workflows/deploy.yml in your app repo, plus ci/coolify-deploy.sh
+# to the same path in the repo.
+#
+# Coolify side (once per app):
+#   + New → Docker Image → ghcr.io/<owner>/<repo>:latest   (lower-case)
+#   Registries → Log in to GHCR on every server (token with read:packages)
+#   For PR previews: app → Preview Deployments → enable
+#
+# Repo secrets:   COOLIFY_TOKEN       API token with "deploy" (+ "write" if PIN_IMAGE_TAG)
+#                 COOLIFY_WEBHOOK     app → Webhooks → Deploy Webhook URL
+#                 CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET   (only if Coolify is behind Cloudflare Access)
+# Repo variables: PIN_IMAGE_TAG=true  deploy the exact commit image (sha-…) instead of :latest
+# =============================================================================
+name: Build & deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm          # same CPU architecture as the Mac Studios
+    steps:
+      - uses: actions/checkout@v4
+      # ---- replace with your project's checks ----
+      - name: Tests
+        run: |
+          echo "Add your test / lint commands here (npm test, pytest, go test ./..., ...)"
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04-arm          # native arm64 build: no QEMU emulation, much faster
+    outputs:
+      sha_tag: ${{ steps.vars.outputs.sha_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: vars
+        run: echo "sha_tag=sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=sha-${{ github.sha }},enable=${{ github.event_name != 'pull_request' }}
+            type=ref,event=pr
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    # PRs from forks have no secrets — skip them
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'preview' || 'production' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci/coolify-deploy.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Deploy to Coolify
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          # production: optionally pin the exact image of this commit
+          COOLIFY_IMAGE_TAG: ${{ github.event_name != 'pull_request' && vars.PIN_IMAGE_TAG == 'true' && needs.build.outputs.sha_tag || '' }}
+          # pull requests: preview deployment using the pr-<n> image
+          COOLIFY_PR: ${{ github.event.pull_request.number }}
+          COOLIFY_DOCKER_TAG: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || '' }}
+        run: bash ci/coolify-deploy.sh

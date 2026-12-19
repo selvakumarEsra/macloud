@@ -1,0 +1,51 @@
+# =============================================================================
+# Simpler alternative: Coolify builds the app from Git (Nixpacks / Dockerfile /
+# Compose). GitHub Actions only runs the tests, then tells Coolify to deploy.
+# Copy to .github/workflows/deploy.yml, plus ci/coolify-deploy.sh.
+#
+# Coolify side: + New → Private Repository (with GitHub App) → pick repo/branch.
+#   In the app's Advanced settings turn OFF "Auto Deploy", so only green
+#   test runs deploy. (Leave the GitHub App installed for PR previews.)
+#
+# Repo secrets: COOLIFY_TOKEN, COOLIFY_WEBHOOK (+ CF_ACCESS_* if behind Access)
+#
+# Trade-off vs build-and-deploy.yml: no registry needed, but builds run on
+# your Mac Studio VMs (uses their CPU during deploys; slower for big images).
+# =============================================================================
+name: Test & deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: |
+          echo "Add your test / lint commands here"
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci/coolify-deploy.sh
+          sparse-checkout-cone-mode: false
+      - name: Deploy to Coolify (Coolify builds from source)
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          COOLIFY_TIMEOUT: "1800"
+        run: bash ci/coolify-deploy.sh

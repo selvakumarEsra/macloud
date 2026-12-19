@@ -1,0 +1,97 @@
+# Builds the macloud Mac app and publishes it as a GitHub Release (specs/release.md).
+#   git tag v2.0.1 && git push origin v2.0.1
+# Bump the version in app/package.json, app/src-tauri/Cargo.toml and
+# app/src-tauri/tauri.conf.json first: the build fails if they don't match the tag.
+# Apple Silicon only (the macloud CLI refuses other Macs). The app is ad-hoc signed, not
+# notarized: the website tells people how to open it the first time.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, e.g. v2.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  ASSET: macloud-macos-arm64.dmg
+
+jobs:
+  mac:
+    runs-on: macos-latest # Apple Silicon runner
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check the tag matches the app version
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $TAG is not v<major>.<minor>.<patch>"; exit 1; }
+          want="${TAG#v}"
+          conf=$(python3 -c 'import json;print(json.load(open("app/src-tauri/tauri.conf.json"))["version"])')
+          pkg=$(python3 -c 'import json;print(json.load(open("app/package.json"))["version"])')
+          cargo=$(sed -nE 's/^version = "(.*)"/\1/p' app/src-tauri/Cargo.toml | head -1)
+          bad=0
+          for pair in "app/src-tauri/tauri.conf.json=$conf" "app/package.json=$pkg" "app/src-tauri/Cargo.toml=$cargo"; do
+            if [[ "${pair#*=}" != "$want" ]]; then
+              echo "::error file=${pair%%=*}::version ${pair#*=} does not match tag $TAG"; bad=1
+            fi
+          done
+          exit $bad
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - name: Install the Tauri CLI
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - name: Build the app
+        working-directory: app
+        run: |
+          rustup target add aarch64-apple-darwin
+          npx tauri build --target aarch64-apple-darwin --bundles app,dmg
+
+      - name: Check the app and collect the disk image
+        run: |
+          bundle=app/src-tauri/target/aarch64-apple-darwin/release/bundle
+          codesign --verify --deep --strict --verbose=2 "$bundle/macos/macloud.app"
+          lipo -archs "$bundle/macos/macloud.app/Contents/MacOS/macloud" | grep -qw arm64
+          dmg=$(ls "$bundle"/dmg/*.dmg | head -1)
+          [[ -s "$dmg" ]] || { echo "::error::no disk image built"; exit 1; }
+          cp "$dmg" "$ASSET"
+          shasum -a 256 "$ASSET" | tee "$ASSET.sha256"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          owner=$(tr 'A-Z' 'a-z' <<<"${GITHUB_REPOSITORY%%/*}")
+          site="https://${owner}.github.io/${GITHUB_REPOSITORY#*/}/#first-open"
+          cat > notes.md <<EOF
+          **Download:** \`$ASSET\` (Mac with Apple Silicon, macOS 13 or later).
+
+          This app isn't signed with an Apple Developer ID yet, so macOS blocks it the first time.
+          Open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+          Step by step: $site
+
+          SHA-256: \`$(cut -d' ' -f1 "$ASSET.sha256")\`
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+            gh release edit "$TAG" --notes-file notes.md --draft=false
+          else
+            gh release create "$TAG" "$ASSET" "$ASSET.sha256" \
+              --title "macloud ${TAG#v}" --notes-file notes.md --verify-tag
+          fi

@@ -1,0 +1,12 @@
+# Local settings and secrets (REQ-REL-006)
+config.env
+config.env.bak
+*.env.bak
+*.env
+!config.env.example
+nodes/
+
+# Build output and dependencies
+app/node_modules/
+app/src-tauri/target/
+.DS_Store

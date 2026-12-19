@@ -1,0 +1,152 @@
+# macloud alert rules — Prometheus format.
+# Edit freely; apply with: ./macloud reprovision   (or reload Prometheus)
+groups:
+  - name: macloud-availability
+    rules:
+      - alert: TargetDown
+        expr: up{job=~"vm-node|vm-cadvisor|mac-host"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} on {{ with $labels.node }}{{ . }}{{ else }}{{ $labels.mac }}{{ end }} is unreachable"
+          description: "Prometheus can't scrape {{ $labels.instance }} for 2 minutes. The VM or Mac may be down, asleep, or off the network."
+
+      - alert: UTMVirtualMachineStopped
+        expr: utm_vm_up == 0 and on(vm, mac) utm_vm_expected == 1
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "UTM VM {{ $labels.vm }} on {{ $labels.mac }} is {{ with $labels.status }}{{ . }}{{ else }}not running{{ end }}"
+          description: "The VM is not in 'started' state in UTM. The autostart watchdog should restart it within 5 minutes."
+
+      - alert: UTMAppNotRunning
+        expr: macloud_utm_app_running == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "UTM is not running on {{ $labels.mac }}"
+          description: "No VMs can run. Check automatic login and the macloud LaunchAgent."
+
+      - alert: UTMCollectorStale
+        expr: time() - macloud_utm_scrape_timestamp_seconds > 300
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "UTM metrics on {{ $labels.mac }} are stale"
+          description: "The macloud utm-metrics LaunchAgent hasn't written metrics for 5+ minutes."
+
+      - alert: PublicEndpointDown
+        expr: probe_success{job="blackbox"} == 0
+        for: 3m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} is failing"
+          description: "HTTP probe has failed for 3 minutes (via Cloudflare / public DNS)."
+
+      - alert: CloudflareTunnelDown
+        expr: up{job="cloudflared"} == 0 or cloudflared_tunnel_ha_connections{job="cloudflared"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Cloudflare Tunnel connector on {{ $labels.node }} is down"
+          description: "Public sites served through this tunnel are unreachable. Check: sudo docker logs macloud-tunnel-cloudflared-1"
+
+      - alert: CloudflareTunnelDegraded
+        expr: cloudflared_tunnel_ha_connections{job="cloudflared"} > 0 and cloudflared_tunnel_ha_connections{job="cloudflared"} < 2
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Cloudflare Tunnel on {{ $labels.node }} has only {{ $value }} edge connection(s)"
+          description: "Normally 4. Usually a flaky uplink from this Mac; traffic still flows."
+
+      - alert: TLSCertificateExpiringSoon
+        expr: (probe_ssl_earliest_cert_expiry{job="blackbox"} - time()) / 86400 < 14
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "TLS certificate for {{ $labels.instance }} expires in {{ $value | humanize }} days"
+
+  - name: macloud-vm-resources
+    rules:
+      - alert: HighCPU
+        expr: 100 - (avg by (node) (rate(node_cpu_seconds_total{job="vm-node",mode="idle"}[5m])) * 100) > 90
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "CPU on {{ $labels.node }} above 90% for 15 min ({{ $value | humanize }}%)"
+
+      - alert: HighMemory
+        expr: (1 - node_memory_MemAvailable_bytes{job="vm-node"} / node_memory_MemTotal_bytes{job="vm-node"}) * 100 > 90
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Memory on {{ $labels.node }} above 90% ({{ $value | humanize }}%)"
+          description: "Consider giving the VM more RAM in config.env (VM_MEMORY_MB) or limiting ClickHouse max_server_memory_usage."
+
+      - alert: SwapHeavy
+        expr: (1 - node_memory_SwapFree_bytes{job="vm-node"} / node_memory_SwapTotal_bytes{job="vm-node"}) * 100 > 50 and node_memory_SwapTotal_bytes{job="vm-node"} > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.node }} is using {{ $value | humanize }}% of swap"
+
+      - alert: DiskSpaceLow
+        expr: 100 * node_filesystem_avail_bytes{job="vm-node",fstype=~"ext4|xfs|btrfs"} / node_filesystem_size_bytes{job="vm-node",fstype=~"ext4|xfs|btrfs"} < 15
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.node }}:{{ $labels.mountpoint }} has {{ $value | humanize }}% free"
+
+      - alert: DiskSpaceCritical
+        expr: 100 * node_filesystem_avail_bytes{job="vm-node",fstype=~"ext4|xfs|btrfs"} / node_filesystem_size_bytes{job="vm-node",fstype=~"ext4|xfs|btrfs"} < 5
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.node }}:{{ $labels.mountpoint }} almost full ({{ $value | humanize }}% free)"
+
+      - alert: DiskWillFillIn24h
+        expr: predict_linear(node_filesystem_avail_bytes{job="vm-node",fstype=~"ext4|xfs|btrfs"}[6h], 24 * 3600) < 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.node }}:{{ $labels.mountpoint }} will fill up within 24h at the current rate"
+
+      - alert: RebootRequired
+        expr: node_reboot_required{job="vm-node"} > 0
+        for: 24h
+        labels: { severity: info }
+        annotations:
+          summary: "{{ $labels.node }} needs a reboot to finish updates"
+
+      - alert: ContainerMemoryNearLimit
+        expr: |
+          container_memory_working_set_bytes{job="vm-cadvisor",name!=""}
+            / (container_spec_memory_limit_bytes{job="vm-cadvisor",name!=""} > 0) * 100 > 90
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Container {{ $labels.name }} on {{ $labels.node }} at {{ $value | humanize }}% of its memory limit"
+
+  - name: macloud-mac-host
+    rules:
+      - alert: MacMemoryPressure
+        expr: macloud_mac_memory_free_percent < 10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Mac {{ $labels.mac }} is low on memory ({{ $value }}% free)"
+          description: "VMs are using too much of the Mac's RAM. Lower VM_MEMORY_MB or run fewer VMs on this Mac."
+
+      - alert: MacDiskSpaceLow
+        expr: 100 * node_filesystem_avail_bytes{job="mac-host",mountpoint="/System/Volumes/Data"} / node_filesystem_size_bytes{job="mac-host",mountpoint="/System/Volumes/Data"} < 15
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Mac {{ $labels.mac }} disk has {{ $value | humanize }}% free"
+          description: "VM disks are sparse and grow as data is written. A full Mac disk will pause or corrupt VMs."
+
+      - alert: MacRebooted
+        expr: time() - node_boot_time_seconds{job="mac-host"} < 600
+        labels: { severity: info }
+        annotations:
+          summary: "Mac {{ $labels.mac }} restarted in the last 10 minutes"

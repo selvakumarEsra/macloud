@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# macloud-targets — manage what the controller's Prometheus monitors.
+# Installed on the controller VM as /usr/local/sbin/macloud-targets.
+# Prometheus re-reads these files automatically (no restart needed).
+#
+#   macloud-targets add vm   <name> <host>        node_exporter :9100 + cAdvisor :9280
+#   macloud-targets add mac  <name> <host>        Mac host agent :9100
+#   macloud-targets add url  <name> <https://...> uptime + TLS probe
+#   macloud-targets add tunnel <name> <host>      Cloudflare Tunnel connector metrics :20241
+#   macloud-targets remove   <vm|mac|url> <name>
+#   macloud-targets list
+set -euo pipefail
+
+T="${TARGETS_DIR:-/opt/macloud-monitoring/targets}"
+for f in vm-node vm-cadvisor mac-host probes cloudflared; do
+  [[ -f "$T/$f.json" ]] || echo '[]' > "$T/$f.json"
+done
+
+die() { echo "macloud-targets: $*" >&2; exit 1; }
+
+# upsert <file> <target> <label-key> <label-value>
+upsert() {
+  local file="$T/$1.json" tmp
+  tmp="$(mktemp "$T/.tmp.XXXXXX")"
+  jq --arg t "$2" --arg k "$3" --arg v "$4" \
+     '[.[] | select(.labels[$k] != $v and .targets[0] != $t)] + [{targets: [$t], labels: {($k): $v}}]' \
+     "$file" > "$tmp"
+  chmod 644 "$tmp"; mv "$tmp" "$file"
+}
+
+# drop <file> <label-key> <label-value>
+drop() {
+  local file="$T/$1.json" tmp
+  tmp="$(mktemp "$T/.tmp.XXXXXX")"
+  jq --arg k "$2" --arg v "$3" '[.[] | select(.labels[$k] != $v)]' "$file" > "$tmp"
+  chmod 644 "$tmp"; mv "$tmp" "$file"
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "name must be letters, digits, . _ - only"; }
+
+case "${1:-}" in
+  add)
+    kind="${2:-}"; name="${3:-}"; host="${4:-}"
+    [[ -n "$kind" && -n "$name" && -n "$host" ]] || die "usage: add <vm|mac|url|tunnel> <name> <host|url>"
+    valid_name "$name"
+    case "$kind" in
+      vm)  upsert vm-node     "${host}:9100" node "$name"
+           upsert vm-cadvisor "${host}:9280" node "$name" ;;
+      mac) upsert mac-host    "${host}:9100" mac  "$name" ;;
+      url) [[ "$host" =~ ^https?:// ]] || die "url must start with http:// or https://"
+           upsert probes      "$host"        probe "$name" ;;
+      tunnel) upsert cloudflared "${host}:${CLOUDFLARED_METRICS_PORT:-20241}" node "$name" ;;
+      *) die "kind must be vm, mac, url or tunnel" ;;
+    esac
+    echo "added $kind $name → $host"
+    ;;
+  remove)
+    kind="${2:-}"; name="${3:-}"
+    [[ -n "$kind" && -n "$name" ]] || die "usage: remove <vm|mac|url> <name>"
+    case "$kind" in
+      vm)  drop vm-node node "$name"; drop vm-cadvisor node "$name" ;;
+      mac) drop mac-host mac "$name" ;;
+      url) drop probes probe "$name" ;;
+      tunnel) drop cloudflared node "$name" ;;
+      *) die "kind must be vm, mac, url or tunnel" ;;
+    esac
+    echo "removed $kind $name"
+    ;;
+  list)
+    printf '%-6s %-22s %s\n' KIND NAME TARGET
+    jq -r '.[] | "vm     \(.labels.node | .[0:22] | . + " " * (22 - length)) \(.targets[0])"'   "$T/vm-node.json"
+    jq -r '.[] | "mac    \(.labels.mac  | .[0:22] | . + " " * (22 - length)) \(.targets[0])"'   "$T/mac-host.json"
+    jq -r '.[] | "url    \(.labels.probe| .[0:22] | . + " " * (22 - length)) \(.targets[0])"'   "$T/probes.json"
+    jq -r '.[] | "tunnel \(.labels.node | .[0:22] | . + " " * (22 - length)) \(.targets[0])"'   "$T/cloudflared.json"
+    ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

@@ -1,0 +1,2989 @@
+#!/usr/bin/env bash
+# =============================================================================
+# macloud — turn an Apple Silicon Mac (e.g. Mac Studio) into a private-cloud
+# node: an Ubuntu Server VM in UTM (Apple Virtualization), networked and
+# provisioned with Docker, tuning, firewall and (optionally) Coolify,
+# Tailscale and Cloudflare Tunnel.
+#
+# Usage:  ./macloud [-y] <command> [node] [args]
+#
+# Setup
+#   setup                  First run: control VM (Coolify, Grafana), its domain + tunnel,
+#                          Coolify API access, Mac metrics agent. Safe to re-run.
+#
+# Nodes
+#   new-node <name> --domain app1.com [--cpus 8] [--memory 32] [--disk 500]
+#                          Create a VM with its own domain (writes nodes/<name>.env).
+#                          The first time, also creates the control VM.
+#                          Each node gets the next static IP and is added to Coolify + monitoring.
+#   list                   All nodes: role, state, IP
+#   destroy <name>         Delete one node (type its name to confirm)
+#   destroy --all          Delete all worker nodes   (--include-control: the control VM too)
+#
+# Per node  (./macloud <command> <name>)
+#   status | ssh [cmd] | start | stop | restart | wait | doctor | logs | reprovision | ip
+#   autostart <name> enable|disable
+#
+# Public access  (each VM: own Cloudflare Tunnel + own domain, e.g. app1.com and *.app1.com)
+#   domain <name> [new-domain] [--force]           show / change a VM's domain
+#   expose <name> <hostname> [service] [--force]   e.g. expose cloud-node-01 app.example.com
+#   unexpose <name> <hostname>   |   tunnel <name>   (status + hostnames)
+#   public-admin [on|off|status]   Coolify + Grafana at coolify./grafana.<control domain> (strong passwords required)
+#
+# Coolify & monitoring  (always the control VM)
+#   coolify admin|login|sync|status|apps|deploy|url   (./macloud coolify for help)
+#   monitor host-agent|add|remove|list|status|open|password|tunnel
+#
+# This Mac
+#   host-setup             Install UTM + qemu, no sleep, restart after power loss
+#   ips                    Static IPs assigned on this Mac
+#
+# Requires macOS 13+ on Apple Silicon. Written for macOS's bash 3.2.
+# =============================================================================
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+MACLOUD_VERSION="2.0.0"
+# config.env and nodes/ live in MACLOUD_HOME (the macloud app sets it); default: next to this script
+CONF_DIR="${MACLOUD_HOME:-$SCRIPT_DIR}"
+CONFIG_FILE="$CONF_DIR/config.env"
+GUI_MODE=false; [[ "${MACLOUD_GUI:-}" == 1 ]] && GUI_MODE=true
+# apps started from Finder get a minimal PATH: add Homebrew's
+export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH"
+ASSUME_YES=false
+UTMCTL="/Applications/UTM.app/Contents/MacOS/utmctl"
+
+# ---- output helpers ---------------------------------------------------------
+c_blue=$'\033[1;34m'; c_yel=$'\033[1;33m'; c_red=$'\033[1;31m'; c_grn=$'\033[1;32m'; c_off=$'\033[0m'
+if $GUI_MODE || [[ ! -t 1 ]]; then c_blue=""; c_yel=""; c_red=""; c_grn=""; c_off=""; fi
+log()  { printf '%s==>%s %s\n' "$c_blue" "$c_off" "$*"; }
+ok()   { printf '%s ✓%s %s\n' "$c_grn" "$c_off" "$*"; }
+warn() { printf '%s !!%s %s\n' "$c_yel" "$c_off" "$*" >&2; }
+die()  { printf '%s xx%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
+# machine-readable events for the macloud app: "@@{json}" lines on stdout (GUI mode only)
+ev() { $GUI_MODE || return 0; printf '@@%s\n' "$(jq -nc "$@" 2>/dev/null)"; }
+confirm() {
+  $ASSUME_YES && return 0
+  $GUI_MODE && return 1
+  local ans; read -r -p "$1 [y/N] " ans; [[ "$ans" == "y" || "$ans" == "Y" ]]
+}
+
+# ---- config -----------------------------------------------------------------
+# Coolify requires: 8+ chars, upper + lower case, a digit and a symbol. Derive the
+# closest valid password from a name: "cloud-node-01" -> "Cloud-node-01".
+coolify_password_from() {
+  local n="$1" pw
+  pw="$(printf '%s' "${n:0:1}" | tr 'a-z' 'A-Z')${n:1}"
+  [[ "$pw" =~ [A-Z] ]] || pw="A$pw"
+  [[ "$pw" =~ [a-z] ]] || pw="${pw}x"
+  [[ "$pw" =~ [0-9] ]] || pw="${pw}1"
+  [[ "$pw" =~ [^A-Za-z0-9] ]] || pw="${pw}!"
+  while [[ ${#pw} -lt 8 ]]; do pw="${pw}!"; done
+  printf '%s' "$pw"
+}
+coolify_password_ok() {
+  local p="$1"
+  [[ ${#p} -ge 8 && "$p" =~ [A-Z] && "$p" =~ [a-z] && "$p" =~ [0-9] && "$p" =~ [^A-Za-z0-9] ]]
+}
+
+load_config() {
+  # A node file (./macloud -c nodes/<vm>.env …) only holds what differs: config.env is
+  # loaded first, then the node file. Per-VM settings are NOT inherited from config.env.
+  local base_cfg="$CONF_DIR/config.env"
+  LAYERED=false
+  local base_cf_token="" base_api_token="" base_acct=""
+  if [[ "$CONFIG_FILE" != "$base_cfg" && -f "$base_cfg" ]]; then
+    # shellcheck disable=SC1090
+    source "$base_cfg"
+    base_cf_token="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+    base_api_token="${CLOUDFLARE_API_TOKEN:-}"; base_acct="${CLOUDFLARE_ACCOUNT_ID:-}"
+    # per-VM settings are never inherited (VM_CPUS/MEMORY/DISK are: they're the worker defaults).
+    # A tunnel token belongs to exactly one VM: two VMs on one token would split its traffic.
+    # TUNNEL_DOMAIN is each VM's own domain.
+    unset VM_NAME VM_HOSTNAME VM_MAC STATIC_IP_CIDR ROLE INSTALL_CLOUDFLARED CLOUDFLARE_TUNNEL_TOKEN VM_DOMAIN TUNNEL_DOMAIN
+    LAYERED=true
+  fi
+  if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+  elif $LAYERED && [[ -n "${NODE_FALLBACK_NAME:-}" ]]; then
+    VM_NAME="$NODE_FALLBACK_NAME"      # a VM made by an older macloud: no node file
+  elif $LAYERED; then
+    die "Node file not found: $CONFIG_FILE"
+  else
+    [[ -f "$base_cfg" ]] || $GUI_MODE || [[ "${CMD:-}" == set-config ]] || warn "No config.env — using defaults (cp config.env.example config.env)"
+  fi
+  CONTROL_NAME="${CONTROL_NAME:-macloud-control}"
+  CONTROL_HOST="${CONTROL_HOST:-auto}"
+  CONTROL_CPUS="${CONTROL_CPUS:-2}"
+  CONTROL_MEMORY_MB="${CONTROL_MEMORY_MB:-6144}"
+  CONTROL_DISK_GB="${CONTROL_DISK_GB:-100}"
+  if $LAYERED; then
+    [[ -n "${VM_NAME:-}" ]] || die "$CONFIG_FILE must set VM_NAME"
+    if [[ -z "${ROLE:-}" ]]; then
+      if [[ "$VM_NAME" == "$CONTROL_NAME" ]]; then ROLE=controller; else ROLE=worker; fi
+    fi
+    # a token left in config.env (older setups) belongs to the control VM
+    if [[ "$ROLE" == "controller" && -z "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then CLOUDFLARE_TUNNEL_TOKEN="$base_cf_token"; fi
+    TUNNEL_DOMAIN="${TUNNEL_DOMAIN:-${VM_DOMAIN:-}}"     # VM_DOMAIN: name used by macloud 1.x
+    # Cloudflare API token: the VM's own (nodes/<vm>.env) → config.env → the control VM's
+    if [[ -z "${CLOUDFLARE_API_TOKEN:-}" && "$VM_NAME" != "$CONTROL_NAME" && -f "$(node_file "$CONTROL_NAME")" ]]; then
+      local ct; ct="$(set +u; CLOUDFLARE_API_TOKEN=""; CLOUDFLARE_ACCOUNT_ID=""
+        # shellcheck disable=SC1090
+        source "$(node_file "$CONTROL_NAME")" >/dev/null 2>&1; printf '%s\t%s' "${CLOUDFLARE_API_TOKEN:-}" "${CLOUDFLARE_ACCOUNT_ID:-}")"
+      CLOUDFLARE_API_TOKEN="${ct%%$'\t'*}"; CLOUDFLARE_ACCOUNT_ID="${ct#*$'\t'}"
+    fi
+    # a different token may belong to a different Cloudflare account: re-detect it
+    if [[ "${CLOUDFLARE_API_TOKEN:-}" != "$base_api_token" && "${CLOUDFLARE_ACCOUNT_ID:-}" == "$base_acct" && -n "$base_acct" ]]; then
+      CLOUDFLARE_ACCOUNT_ID=""
+    fi
+  fi
+  VM_NAME="${VM_NAME:-cloud-node-01}"
+  VM_HOSTNAME="${VM_HOSTNAME:-$VM_NAME}"
+  ROLE="${ROLE:-controller}"
+  VM_USER="${VM_USER:-ops}"
+  TIMEZONE="${TIMEZONE:-Asia/Singapore}"
+  VM_CPUS="${VM_CPUS:-8}"
+  VM_MEMORY_MB="${VM_MEMORY_MB:-32768}"
+  VM_DISK_GB="${VM_DISK_GB:-500}"
+  UBUNTU_VERSION="${UBUNTU_VERSION:-26.04}"
+  NET_MODE="${NET_MODE:-bridged}"
+  HOST_INTERFACE="${HOST_INTERFACE:-auto}"
+  VM_MAC="${VM_MAC:-}"
+  IP_MODE="${IP_MODE:-static}"
+  STATIC_IP_CIDR="${STATIC_IP_CIDR:-auto}"
+  STATIC_IP_BASE="${STATIC_IP_BASE:-auto}"
+  GATEWAY="${GATEWAY:-auto}"
+  DNS_SERVERS="${DNS_SERVERS:-auto}"
+  LAN_CIDR="${LAN_CIDR:-auto}"
+  SWAP_GB="${SWAP_GB:-8}"
+  ENABLE_UFW="${ENABLE_UFW:-true}"
+  INSTALL_COOLIFY="${INSTALL_COOLIFY:-auto}"
+  INSTALL_TAILSCALE="${INSTALL_TAILSCALE:-false}"
+  TAILSCALE_AUTHKEY="${TAILSCALE_AUTHKEY:-}"
+  INSTALL_CLOUDFLARED="${INSTALL_CLOUDFLARED:-false}"
+  CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+  TUNNEL_MODE="${TUNNEL_MODE:-auto}"            # auto | off
+  TUNNEL_DOMAIN="${TUNNEL_DOMAIN:-}"
+  VM_DOMAIN="${VM_DOMAIN:-}"                    # this VM's own domain (nodes/<vm>.env)
+  TUNNEL_SSH="${TUNNEL_SSH:-false}"
+  CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
+  CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-}"
+  COOLIFY_SSH_PUBKEY="${COOLIFY_SSH_PUBKEY:-}"
+  EXTRA_SSH_PUBKEYS="${EXTRA_SSH_PUBKEYS:-}"
+  EXTRA_PACKAGES="${EXTRA_PACKAGES:-}"
+  MONITORING_AGENT="${MONITORING_AGENT:-true}"
+  MONITORING_STACK="${MONITORING_STACK:-auto}"
+  GRAFANA_PORT="${GRAFANA_PORT:-3300}"
+  PROM_RETENTION="${PROM_RETENTION:-30d}"
+  MONITOR_MAC_NAME="${MONITOR_MAC_NAME:-}"
+  MONITOR_MAC_HOST="${MONITOR_MAC_HOST:-auto}"
+  MONITOR_URLS="${MONITOR_URLS:-}"
+  ALERT_SLACK_WEBHOOK_URL="${ALERT_SLACK_WEBHOOK_URL:-}"
+  ALERT_TELEGRAM_BOT_TOKEN="${ALERT_TELEGRAM_BOT_TOKEN:-}"
+  ALERT_TELEGRAM_CHAT_ID="${ALERT_TELEGRAM_CHAT_ID:-}"
+  CADVISOR_IMAGE="${CADVISOR_IMAGE:-gcr.io/cadvisor/cadvisor:v0.49.1}"
+  COOLIFY_ADMIN_EMAIL="${COOLIFY_ADMIN_EMAIL:-}"
+  # Default logins are derived from the VM name (override any of them in config.env)
+  COOLIFY_ADMIN_NAME="${COOLIFY_ADMIN_NAME:-$(printf '%s' "$VM_NAME" | tr -c 'A-Za-z0-9 _-' '-')}"
+  COOLIFY_ADMIN_PASSWORD="${COOLIFY_ADMIN_PASSWORD:-$(coolify_password_from "$VM_NAME")}"
+  GRAFANA_ADMIN_USER="${GRAFANA_ADMIN_USER:-$VM_NAME}"
+  GRAFANA_ADMIN_PASSWORD="${GRAFANA_ADMIN_PASSWORD:-$VM_NAME}"
+  COOLIFY_URL="${COOLIFY_URL:-}"
+  CLOUDFLARED_MODE="${CLOUDFLARED_MODE:-docker}"
+  CLOUDFLARED_IMAGE="${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}"
+  CF_ACCESS_CLIENT_ID="${CF_ACCESS_CLIENT_ID:-}"
+  CF_ACCESS_CLIENT_SECRET="${CF_ACCESS_CLIENT_SECRET:-}"
+  REPORT_PORT="${REPORT_PORT:-47123}"
+  STATE_DIR="${STATE_DIR:-$HOME/.macloud}"
+
+  VM_DIR="$STATE_DIR/vms/$VM_NAME"
+  IMG_DIR="$STATE_DIR/images"
+  KEY_FILE="$STATE_DIR/ssh/id_ed25519"
+  KNOWN_HOSTS="$STATE_DIR/ssh/known_hosts"
+
+  if [[ "$ROLE" == "controller" && "$INSTALL_COOLIFY" != "false" ]] && ! coolify_password_ok "$COOLIFY_ADMIN_PASSWORD"; then
+    die "COOLIFY_ADMIN_PASSWORD must be 8+ characters with upper and lower case, a digit and a symbol (Coolify's rule)."
+  fi
+  case "$NET_MODE" in bridged|shared) ;; *) die "NET_MODE must be bridged or shared";; esac
+  case "$IP_MODE"  in dhcp|static) ;;   *) die "IP_MODE must be dhcp or static";; esac
+  case "$ROLE"     in controller|worker) ;; *) die "ROLE must be controller or worker";; esac
+  if [[ "$IP_MODE" == "static" ]]; then
+    # "auto" → the IP this Mac recorded for the VM (assigned at create time)
+    if [[ "$STATIC_IP_CIDR" == "auto" || -z "$STATIC_IP_CIDR" ]]; then
+      local rec; rec="$(registry_get "$VM_NAME")"
+      if [[ -n "$rec" ]]; then STATIC_IP_CIDR="$rec"; fi
+    fi
+    [[ "$STATIC_IP_CIDR" == "auto" || "$STATIC_IP_CIDR" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] \
+      || die "STATIC_IP_CIDR must look like 192.168.0.20/24 (or \"auto\")"
+  fi
+}
+
+require_macos() {
+  [[ "$(uname -s)" == "Darwin" ]] || die "This command runs on macOS."
+  [[ "$(uname -m)" == "arm64" ]]  || die "Apple Silicon (arm64) required."
+  local major; major="$(sw_vers -productVersion | cut -d. -f1)"
+  [[ "$major" -ge 13 ]] || die "macOS 13 or newer required (Linux EFI boot in Apple Virtualization)."
+}
+require_utm() {
+  [[ -x "$UTMCTL" ]] || die "UTM not found in /Applications. Run: ./macloud host-setup"
+}
+
+# ---- host setup -------------------------------------------------------------
+cmd_host_setup() {
+  require_macos
+  cat <<EOF
+This will, on this Mac:
+  1. Install Homebrew packages: UTM (website build, supports bridged networking), qemu (qemu-img)
+  2. Power: never sleep, restart automatically after power failure, wake on LAN   (sudo pmset)
+  3. Turn off *automatic installation* of macOS updates (you still get notified)   (sudo)
+  4. Create $STATE_DIR and an SSH key for the VMs
+EOF
+  confirm "Continue?" || die "Cancelled."
+
+  if ! command -v brew >/dev/null; then
+    die "Homebrew is not installed. Install it from https://brew.sh, then re-run."
+  fi
+  log "Installing UTM, qemu and jq via Homebrew"
+  export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 NONINTERACTIVE=1
+  if [[ -d /Applications/UTM.app ]]; then ok "UTM already installed"; else brew install --cask utm; fi
+  command -v qemu-img >/dev/null || brew install qemu
+  command -v jq >/dev/null || brew install jq
+  ok "qemu-img: $(qemu-img --version | head -1)"
+
+  log "Power settings and macOS updates (asks for your password)"
+  priv_run "pmset -a sleep 0 disksleep 0 displaysleep 15 powernap 0 womp 1 autorestart 1
+    pmset -a standby 0 2>/dev/null || true
+    pmset -a autopoweroff 0 2>/dev/null || true
+    defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
+    defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false" \
+    || warn "Power settings not changed (password dialog cancelled). The Mac may sleep and stop the VMs."
+  ok "pmset: $(pmset -g | grep -E ' sleep|autorestart' | tr -s ' ' | tr '\n' ' ')"
+  ok "macOS will notify about updates but not install them on its own"
+
+  ensure_ssh_key
+
+  cat <<EOF
+
+${c_grn}Host ready.${c_off} Manual steps macOS doesn't allow scripting:
+  • System Settings → Users & Groups → Automatically log in as: <this user>
+    (needed so UTM/the VM start after a reboot; requires FileVault OFF —
+     if you keep FileVault on, someone must log in after every reboot)
+  • Open UTM once and accept any first-run prompts.
+  • Plug the Mac into Ethernet (bridged VMs on Wi-Fi often don't get an IP).
+  • Recommended: a UPS.
+
+Next: ./macloud setup   (or open the macloud app)
+EOF
+}
+
+priv_run() {   # priv_run <shell snippet> — as root: sudo in a terminal, the macOS password dialog in the app
+  if $GUI_MODE || [[ ! -t 0 ]]; then
+    local esc; esc="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    osascript -e "do shell script \"$esc\" with administrator privileges" >/dev/null
+  else
+    sudo bash -c "$1"
+  fi
+}
+
+host_missing() {   # what this Mac still needs before macloud can create VMs (one per line)
+  [[ -d /Applications/UTM.app ]] || echo utm
+  command -v qemu-img >/dev/null || echo qemu
+  command -v jq >/dev/null || echo jq
+  return 0
+}
+
+ensure_ssh_key() {
+  mkdir -p "$STATE_DIR/ssh"; chmod 700 "$STATE_DIR/ssh"
+  if [[ ! -f "$KEY_FILE" ]]; then
+    log "Generating SSH key for VM access: $KEY_FILE"
+    ssh-keygen -t ed25519 -N "" -C "macloud@$(hostname -s)" -f "$KEY_FILE" >/dev/null
+  fi
+}
+
+# ---- image ------------------------------------------------------------------
+fetch_image() {
+  mkdir -p "$IMG_DIR"
+  local base="https://cloud-images.ubuntu.com/releases/${UBUNTU_VERSION}/release"
+  local name="ubuntu-${UBUNTU_VERSION}-server-cloudimg-arm64.img"
+  IMAGE_PATH="$IMG_DIR/$name"
+  if [[ -f "$IMAGE_PATH" ]]; then ok "Using cached image $name"; return; fi
+  log "Downloading Ubuntu ${UBUNTU_VERSION} Server (arm64) cloud image"
+  if $GUI_MODE; then
+    # the app shows a progress bar: report percent every few seconds
+    curl -fsSL --retry 3 -o "$IMAGE_PATH.part" "$base/$name" &
+    local cpid=$! total=0 have=0 pct=-1 p
+    total="$( (curl -fsSIL "$base/$name" || true) | awk 'tolower($1)=="content-length:" {v=$2} END {print v+0}' | tr -d '\r')"
+    while kill -0 "$cpid" 2>/dev/null; do
+      have="$(stat -f %z "$IMAGE_PATH.part" 2>/dev/null || stat -c %s "$IMAGE_PATH.part" 2>/dev/null || echo 0)"
+      if [[ "${total:-0}" -gt 0 ]]; then p=$(( have * 100 / total ))
+        [[ "$p" != "$pct" ]] && pct="$p" && ev --argjson p "$p" '{t:"download", pct:$p}'; fi
+      sleep 2
+    done
+    wait "$cpid" || die "Download failed: $base/$name"
+  else
+    curl -fL --retry 3 --progress-bar -o "$IMAGE_PATH.part" "$base/$name"
+  fi
+  curl -fsSL --retry 3 -o "$IMG_DIR/SHA256SUMS-$UBUNTU_VERSION" "$base/SHA256SUMS"
+  local want got
+  want="$(grep " \*\?$name\$" "$IMG_DIR/SHA256SUMS-$UBUNTU_VERSION" | awk '{print $1}')"
+  got="$(shasum -a 256 "$IMAGE_PATH.part" | awk '{print $1}')"
+  [[ -n "$want" && "$want" == "$got" ]] || { rm -f "$IMAGE_PATH.part"; die "Checksum mismatch for $name"; }
+  mv "$IMAGE_PATH.part" "$IMAGE_PATH"
+  ok "Image verified (sha256 $got)"
+}
+
+is_lts() {   # Ubuntu LTS = even year, April release (24.04, 26.04, 28.04 …)
+  local y="${1%%.*}" m="${1#*.}"
+  [[ "$m" == "04" && $((10#$y % 2)) -eq 0 ]]
+}
+
+# ---- cloud-init seed --------------------------------------------------------
+b64() { base64 < "$1" | tr -d '\n'; }
+
+build_guest_bundle() {   # everything in ./guest, packed for the VM
+  COPYFILE_DISABLE=1 tar -czf "$VM_DIR/guest.tgz" -C "$SCRIPT_DIR/guest" .
+}
+
+random_mac() {
+  # locally administered, unicast
+  printf '02:%02x:%02x:%02x:%02x:%02x\n' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256))
+}
+
+write_provision_env() {
+  local out="$1" v
+  : > "$out"
+  MONITOR_MAC_NAME="$(mac_name)"
+  MONITOR_MAC_HOST="$(mac_host_addr)"
+  MACLOUD_REPORT=""
+  [[ -n "$MONITOR_MAC_HOST" ]] && MACLOUD_REPORT="${MONITOR_MAC_HOST}:${REPORT_PORT}"
+  local lan_cfg="$LAN_CIDR"
+  LAN_CIDR="$(effective_lan_cidr)"
+  if [[ -n "$MONITOR_MAC_HOST" && -n "$LAN_CIDR" ]] && ! ip_in_cidr "$MONITOR_MAC_HOST" "$LAN_CIDR"; then
+    warn "LAN_CIDR=$LAN_CIDR doesn't include this Mac ($MONITOR_MAC_HOST). The Mac is always allowed anyway,"
+    warn "but other machines on your network won't reach the VM. Use LAN_CIDR=\"auto\"."
+  fi
+  for v in VM_USER VM_HOSTNAME ROLE TIMEZONE SWAP_GB ENABLE_UFW LAN_CIDR INSTALL_COOLIFY \
+           INSTALL_TAILSCALE TAILSCALE_AUTHKEY INSTALL_CLOUDFLARED CLOUDFLARE_TUNNEL_TOKEN \
+           COOLIFY_SSH_PUBKEY EXTRA_PACKAGES \
+           MONITORING_AGENT MONITORING_STACK GRAFANA_PORT PROM_RETENTION MONITOR_MAC_NAME \
+           MONITOR_MAC_HOST MONITOR_URLS ALERT_SLACK_WEBHOOK_URL ALERT_TELEGRAM_BOT_TOKEN \
+           ALERT_TELEGRAM_CHAT_ID CADVISOR_IMAGE COOLIFY_ADMIN_EMAIL COOLIFY_ADMIN_NAME \
+           COOLIFY_ADMIN_PASSWORD GRAFANA_ADMIN_USER GRAFANA_ADMIN_PASSWORD \
+           CLOUDFLARED_MODE CLOUDFLARED_IMAGE MACLOUD_REPORT; do
+    printf '%s=%q\n' "$v" "${!v}" >> "$out"
+  done
+  chmod 600 "$out"
+  LAN_CIDR="$lan_cfg"
+}
+
+cmd_render_seed() {
+  ensure_static_ip
+  ensure_ssh_key
+  local seed="$VM_DIR/seed"
+  mkdir -p "$seed"; chmod 700 "$VM_DIR"
+
+  # Keep the MAC stable across re-renders so DHCP reservations keep working
+  if [[ -z "$VM_MAC" ]]; then
+    if [[ -f "$VM_DIR/mac" ]]; then VM_MAC="$(cat "$VM_DIR/mac")"; else VM_MAC="$(random_mac)"; fi
+  fi
+  echo "$VM_MAC" > "$VM_DIR/mac"
+
+  write_provision_env "$VM_DIR/provision.env"
+  build_guest_bundle
+
+  local keys key
+  keys="      - $(cat "$KEY_FILE.pub")"
+  if [[ -n "$EXTRA_SSH_PUBKEYS" ]]; then
+    while IFS= read -r key; do
+      [[ -n "$key" ]] && keys="$keys"$'\n'"      - $key"
+    done <<< "$EXTRA_SSH_PUBKEYS"
+  fi
+
+  cat > "$seed/meta-data" <<EOF
+instance-id: ${VM_NAME}-$(date +%Y%m%d%H%M%S)
+local-hostname: ${VM_HOSTNAME}
+EOF
+
+  cat > "$seed/user-data" <<EOF
+#cloud-config
+hostname: ${VM_HOSTNAME}
+preserve_hostname: false
+timezone: ${TIMEZONE}
+ssh_pwauth: false
+users:
+  - name: ${VM_USER}
+    gecos: macloud admin
+    groups: [sudo, adm]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+${keys}
+growpart:
+  mode: auto
+  devices: ["/"]
+bootcmd:
+  # tell the Mac our IP as early as possible (macloud create/wait listens on ${REPORT_PORT})
+  - [bash, -c, "( for i in \$(seq 90); do ip=\$(hostname -I 2>/dev/null | awk '{print \$1}'); if [ -n \"\$ip\" ] && [ -n '${MACLOUD_REPORT}' ]; then echo \"BOOT \$ip\" > /dev/tcp/${MACLOUD_REPORT%:*}/${REPORT_PORT} 2>/dev/null && break; fi; sleep 2; done ) >/dev/null 2>&1 &"]
+write_files:
+  - path: /etc/macloud/provision.env
+    owner: root:root
+    permissions: "0600"
+    encoding: b64
+    content: $(b64 "$VM_DIR/provision.env")
+  - path: /usr/local/share/macloud/guest.tgz
+    owner: root:root
+    permissions: "0600"
+    encoding: b64
+    content: $(b64 "$VM_DIR/guest.tgz")
+runcmd:
+  - [bash, -c, "set -euo pipefail; cd /usr/local/share/macloud && tar -xzf guest.tgz --no-same-owner && install -m 755 provision.sh /usr/local/sbin/macloud-provision && /usr/local/sbin/macloud-provision 2>&1 | tee -a /var/log/macloud-provision.log"]
+final_message: "macloud: cloud-init finished after \$UPTIME seconds"
+EOF
+
+  if [[ "$IP_MODE" == "static" ]]; then
+    local dns_yaml
+    dns_yaml="$(echo "$DNS_SERVERS" | tr -d ' ' | sed 's/,/, /g')"
+    cat > "$seed/network-config" <<EOF
+version: 2
+ethernets:
+  primary:
+    match:
+      name: "en*"
+    dhcp4: false
+    dhcp6: false
+    addresses: [${STATIC_IP_CIDR}]
+    routes:
+      - to: default
+        via: ${GATEWAY}
+    nameservers:
+      addresses: [${dns_yaml}]
+EOF
+  else
+    cat > "$seed/network-config" <<EOF
+version: 2
+ethernets:
+  primary:
+    match:
+      name: "en*"
+    dhcp4: true
+    dhcp6: false
+EOF
+  fi
+  chmod 600 "$seed"/*
+  ok "cloud-init files written to $seed"
+}
+
+build_seed_iso() {
+  rm -f "$VM_DIR/seed.iso" "$VM_DIR/seed.img"
+  hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata \
+    -o "$VM_DIR/seed.iso" "$VM_DIR/seed"
+  # attached as a regular disk (cloud-init finds it by its "cidata" label); .img so UTM imports it as a disk
+  mv "$VM_DIR/seed.iso" "$VM_DIR/seed.img"
+  ok "Setup disk: $VM_DIR/seed.img"
+}
+
+build_disk() {
+  local disk="$VM_DIR/disk.raw"
+  log "Converting cloud image to raw disk (${VM_DISK_GB} GB, sparse)"
+  rm -f "$disk"
+  qemu-img convert -f qcow2 -O raw "$IMAGE_PATH" "$disk"
+  qemu-img resize -f raw "$disk" "${VM_DISK_GB}G" >/dev/null
+  ok "Disk: $disk"
+}
+
+# ---- UTM --------------------------------------------------------------------
+vm_exists() { "$UTMCTL" list 2>/dev/null | awk 'NR>1 {$1="";$2=""; sub(/^  /,""); print}' | grep -Fx "$VM_NAME" >/dev/null; }
+vm_status() { "$UTMCTL" status "$VM_NAME" 2>/dev/null || echo "unknown"; }
+
+utm_create_vm() {
+  local net
+  if [[ "$NET_MODE" == "bridged" ]]; then
+    net="{mode:bridged, host interface:\"${HOST_INTERFACE}\", address:\"${VM_MAC}\"}"
+  else
+    net="{mode:shared, address:\"${VM_MAC}\"}"
+  fi
+  log "Creating VM '$VM_NAME' in UTM (Apple Virtualization, ${VM_CPUS} CPU, ${VM_MEMORY_MB} MiB RAM, $NET_MODE network)"
+  open -ga UTM; sleep 3
+  if ! osascript <<EOF
+tell application "UTM"
+  set diskFile to POSIX file "${VM_DIR}/disk.raw"
+  set seedFile to POSIX file "${VM_DIR}/seed.img"
+  set vm to make new virtual machine with properties {backend:apple, configuration:{name:"${VM_NAME}", notes:"Managed by macloud (role: ${ROLE})", os:linux, memory:${VM_MEMORY_MB}, cpu cores:${VM_CPUS}, drives:{{source:diskFile}, {source:seedFile}}, network interfaces:{${net}}}}
+end tell
+EOF
+  then
+    die "UTM refused to create the VM. Open Script Editor → File → Open Dictionary → UTM to check the property names for your UTM version, or create it by hand (see README: 'Manual VM creation')."
+  fi
+  ok "VM created. UTM copied both disks into its library — removing the temporary copies."
+  rm -f "$VM_DIR/disk.raw" "$VM_DIR/seed.img"
+}
+
+with_timeout() {   # with_timeout <seconds> <cmd...>  (macOS has no `timeout`)
+  local secs="$1"; shift
+  "$@" & local pid=$!
+  ( sleep "$secs"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 & local killer=$!
+  wait "$pid" 2>/dev/null; local rc=$?
+  kill "$killer" 2>/dev/null; wait "$killer" 2>/dev/null
+  return $rc
+}
+
+mac_for_arp() {   # macOS arp prints MACs without leading zeros: 02:0a:.. → 2:a:..
+  local m o out=""
+  [[ -s "$VM_DIR/mac" ]] || return 1
+  m="$(tr 'A-F' 'a-f' < "$VM_DIR/mac")" || return 1
+  for o in ${m//:/ }; do out="$out$(printf '%x' "0x$o"):"; done
+  echo "${out%:}"
+}
+
+arp_lookup() {
+  local m; m="$(mac_for_arp)" || return 1
+  [[ -n "$m" ]] || return 1
+  arp -an 2>/dev/null | awk -v m="$m" 'tolower($4) == m {gsub(/[()]/, "", $2); print $2; exit}'
+}
+
+lan_sweep() {   # ping the /24 once so the VM shows up in the ARP table
+  local me prefix
+  me="$(ipconfig getifaddr "$(host_iface)" 2>/dev/null)" || return 0
+  [[ -n "$me" ]] || return 0
+  prefix="${me%.*}"
+  seq 1 254 | xargs -P 64 -I{} ping -c 1 -W 300 -t 1 -q "$prefix.{}" >/dev/null 2>&1 || true
+}
+
+port_open() {   # port_open <ip> <port>
+  nc -z -G 2 "$1" "$2" >/dev/null 2>&1 || nc -z -w 2 "$1" "$2" >/dev/null 2>&1
+}
+
+resolve_ip() {
+  if [[ "$VM_NAME" == "$CONTROL_NAME" ]] && control_is_remote; then echo "$CONTROL_HOST"; return; fi
+  if [[ "$IP_MODE" == "static" && "$STATIC_IP_CIDR" != "auto" && -n "$STATIC_IP_CIDR" ]]; then echo "${STATIC_IP_CIDR%%/*}"; return; fi
+  local ip=""
+  # 1. what the VM itself reported (first boot / provisioning), if it still answers on SSH
+  if [[ -s "$VM_DIR/ip" ]]; then
+    ip="$(cat "$VM_DIR/ip")"
+    port_open "$ip" 22 || ip=""
+  fi
+  # 2. UTM (works for some backends), 3. macOS DHCP leases (shared/NAT mode)
+  [[ -n "$ip" ]] || ip="$(with_timeout 5 "$UTMCTL" ip-address "$VM_NAME" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
+  if [[ -z "$ip" && -r /var/db/dhcpd_leases ]]; then
+    ip="$(awk -F= -v h="$VM_HOSTNAME" '$1 ~ /name$/ {f=($2==h)} f && $1 ~ /ip_address$/ {print $2; exit}' /var/db/dhcpd_leases)"
+  fi
+  # 4. ARP table by the VM's fixed MAC (bridged), 5. mDNS <hostname>.local
+  [[ -n "$ip" ]] || ip="$(arp_lookup || true)"
+  [[ -n "$ip" ]] || ip="$(with_timeout 4 dscacheutil -q host -a name "${VM_HOSTNAME}.local" 2>/dev/null | awk '/^ip_address:/ {print $2; exit}' || true)"
+  [[ -n "$ip" ]] && echo "$ip"
+}
+
+ssh_ip() {   # ssh_ip <ip> <cmd...> — non-interactive, short timeouts
+  local ip="$1"; shift
+  # shellcheck disable=SC2086
+  ssh ${SSH_EXTRA:-} -i "$KEY_FILE" -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=accept-new \
+      -o ConnectTimeout=5 -o BatchMode=yes -o LogLevel=ERROR "${VM_USER}@${ip}" "$@"
+}
+
+ssh_vm() {
+  local ip; ip="$(resolve_ip)" || true
+  [[ -n "${ip:-}" ]] || die "Can't find $VM_NAME's IP yet (is it running? try: ./macloud wait $VM_NAME or ./macloud doctor $VM_NAME)"
+  # shellcheck disable=SC2086
+  ssh ${SSH_EXTRA:-} -i "$KEY_FILE" -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=accept-new \
+      -o ConnectTimeout=8 -o LogLevel=ERROR "${VM_USER}@${ip}" "$@"
+}
+
+# ---- live progress --------------------------------------------------------------
+# The VM reports "BOOT <ip>", "STAGE <i> <n> <label>", "LOG <line>", "DONE", "FAIL <why>"
+# to a small listener on this Mac. If that can't get through (firewall), we fall back
+# to finding the VM on the network and polling it over SSH.
+LISTENER_PID=""
+start_listener() {
+  : > "$1"
+  nc -lk "$REPORT_PORT" >> "$1" 2>/dev/null &
+  LISTENER_PID=$!
+  sleep 0.5
+  if ! kill -0 "$LISTENER_PID" 2>/dev/null; then
+    LISTENER_PID=""
+    warn "Couldn't listen on port $REPORT_PORT for VM progress (in use?). Falling back to network discovery + SSH."
+  fi
+}
+stop_listener() {
+  [[ -n "$LISTENER_PID" ]] && kill "$LISTENER_PID" 2>/dev/null
+  wait "$LISTENER_PID" 2>/dev/null
+  LISTENER_PID=""
+}
+
+fmt_dur() { local s="$1"; printf '%02d:%02d' $((s / 60)) $((s % 60)); }
+
+is_utf8() { [[ "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" =~ [Uu][Tt][Ff]-?8 ]]; }
+
+bar() {   # bar <done> <total> <width>
+  local d="$1" t="$2" w="${3:-24}" f=0 s="" k full="#" empty="."
+  is_utf8 && full="█" && empty="░"
+  [[ "$t" -gt 0 ]] && f=$(( d * w / t ))
+  for ((k = 0; k < f; k++)); do s="$s$full"; done
+  for ((k = f; k < w; k++)); do s="$s$empty"; done
+  printf '%s' "$s"
+}
+
+watch_progress() {
+  local report="$VM_DIR/report.log" tty=false cols=100
+  [[ -t 1 ]] && tty=true && cols="$(tput cols 2>/dev/null || echo 100)"
+  local start now pos=0 total_lines line kind rest
+  local ip="" booted=0 st_i=0 st_n=12 st_label="Booting VM (waiting for first contact)" st_start
+  local last="" result="" fail_msg="" last_msg last_ssh=0 last_find=0 last_sweep=0 hinted=0
+  local spin='|/-\' nspin=4 sp=0 timeout_s=$(( 45 * 60 )) ev_last=""
+  is_utf8 && spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' && nspin=10
+  start="$(date +%s)"; st_start="$start"; last_msg="$start"
+
+  start_listener "$report"
+  trap 'stop_listener; printf "\n"; exit 130' INT TERM
+
+  finish_stage() {   # print the completed stage as a permanent line
+    [[ "$st_i" -gt 0 ]] || return 0
+    $tty && printf '\r\033[K'
+    printf '  %s✓%s [%d/%d] %s %s(%s)%s\n' "$c_grn" "$c_off" "$st_i" "$st_n" "$st_label" "$c_blue" "$(fmt_dur $(( now - st_start )))" "$c_off"
+  }
+  set_booted() {
+    ip="$1"; echo "$ip" > "$VM_DIR/ip"
+    if [[ "$booted" -eq 0 ]]; then
+      booted=1
+      $tty && printf '\r\033[K'
+      printf '  %s✓%s VM is up at %s %s(%s)%s\n' "$c_grn" "$c_off" "$ip" "$c_blue" "$(fmt_dur $(( now - start )))" "$c_off"
+      st_label="Waiting for provisioning to start"; st_start="$now"
+      ev --arg vm "$VM_NAME" --arg ip "$ip" '{t:"boot", vm:$vm, ip:$ip}'
+    fi
+  }
+  handle() {   # handle "<KIND> <rest>"
+    kind="${1%% *}"; rest="${1#* }"; [[ "$rest" == "$1" ]] && rest=""
+    case "$kind" in
+      BOOT|IP) [[ "$rest" =~ ^[0-9.]+$ ]] && set_booted "$rest" ;;
+      STAGE)
+        local i n label
+        i="${rest%% *}"; rest="${rest#* }"; n="${rest%% *}"; label="${rest#* }"
+        [[ "$i" =~ ^[0-9]+$ && "$n" =~ ^[0-9]+$ ]] || return 0
+        [[ "$i" -eq "$st_i" ]] && return 0
+        finish_stage
+        st_i="$i"; st_n="$n"; st_label="$label"; st_start="$now"; last=""
+        ev --arg vm "$VM_NAME" --argjson i "$i" --argjson n "$n" --arg l "$label" '{t:"stage", vm:$vm, i:$i, n:$n, label:$l}' ;;
+      LOG)  last="$rest" ;;
+      DONE) result=ok ;;
+      FAIL) result=fail; fail_msg="$rest" ;;
+    esac
+  }
+
+  while :; do
+    now="$(date +%s)"
+    # 1. messages pushed by the VM
+    if [[ -s "$report" ]]; then
+      total_lines="$(wc -l < "$report" | tr -d ' ')"
+      while [[ "$pos" -lt "$total_lines" ]]; do
+        pos=$((pos + 1))
+        line="$(sed -n "${pos}p" "$report" | tr -d '\r')"
+        [[ -n "$line" ]] && handle "$line" && last_msg="$now"
+      done
+    fi
+    [[ -n "$result" ]] && break
+
+    # 2. fallback: find the VM on the network
+    if [[ -z "$ip" && $(( now - last_find )) -ge 10 ]]; then
+      last_find="$now"
+      local found; found="$(resolve_ip 2>/dev/null || true)"
+      [[ -n "$found" ]] && set_booted "$found"
+      if [[ -z "$ip" && "$NET_MODE" == "bridged" && $(( now - start )) -ge 45 && $(( now - last_sweep )) -ge 60 ]]; then
+        last_sweep="$now"; lan_sweep &
+      fi
+    fi
+
+    # 3. fallback: VM is reachable but not pushing updates → poll it over SSH
+    if [[ -n "$ip" && $(( now - last_msg )) -ge 25 && $(( now - last_ssh )) -ge 15 ]]; then
+      last_ssh="$now"
+      local out p c
+      out="$(ssh_ip "$ip" 'printf "P:%s\n" "$(cat /var/lib/macloud/progress 2>/dev/null)"
+        printf "L:%s\n" "$(sudo tail -n 1 /var/log/macloud-provision.log 2>/dev/null | cut -c1-200)"
+        printf "D:%s\n" "$([ -f /var/lib/macloud/provisioned ] && echo 1)"
+        printf "C:%s\n" "$(cloud-init status 2>/dev/null | awk "{print \$2}")"' 2>/dev/null || true)"
+      if [[ -n "$out" ]]; then
+        p="$(sed -n 's/^P://p' <<< "$out")"
+        last="$(sed -n 's/^L://p' <<< "$out")"
+        c="$(sed -n 's/^C://p' <<< "$out")"
+        case "$p" in
+          [0-9]*) handle "STAGE $p" ;;
+          DONE*)  result=ok ;;
+          FAIL*)  result=fail; fail_msg="${p#FAIL }" ;;
+        esac
+        [[ "$(sed -n 's/^D://p' <<< "$out")" == 1 ]] && result=ok
+        [[ "$c" == error ]] && result=fail && fail_msg="${fail_msg:-cloud-init reported an error}"
+        [[ -n "$result" ]] && break
+      fi
+    fi
+
+    # 4. help if nothing is happening
+    if [[ -z "$ip" && "$hinted" -eq 0 && $(( now - start )) -ge 180 ]]; then
+      hinted=1
+      $tty && printf '\r\033[K'
+      warn "No contact from the VM after 3 minutes. In another terminal run: ./macloud doctor $VM_NAME"
+      warn "(or open UTM and double-click '$VM_NAME' — the console shows boot messages and its IP)."
+    fi
+    if [[ $(( now - start )) -ge "$timeout_s" ]]; then result="timeout"; break; fi
+
+    # 5. live status line (the app gets the latest log line as an event)
+    if $GUI_MODE && [[ -n "$last" && "$last" != "${ev_last:-}" ]]; then
+      ev_last="$last"; ev --arg vm "$VM_NAME" --arg l "$last" '{t:"log", vm:$vm, line:$l}'
+    fi
+    if $tty; then
+      local s="${spin:$((sp % nspin)):1}"; sp=$((sp + 1))
+      local done_n=$(( st_i > 0 ? st_i - 1 : 0 ))
+      local msg
+      msg="$(printf '%s %s %d/%d %s · %s · total %s' "$s" "$(bar "$done_n" "$st_n" 20)" "$st_i" "$st_n" "$st_label" \
+             "$(fmt_dur $(( now - st_start )))" "$(fmt_dur $(( now - start )))")"
+      [[ -n "$last" ]] && msg="$msg  │ $last"
+      printf '\r\033[K%s' "${msg:0:$((cols - 1))}"
+    fi
+    sleep 1
+  done
+
+  stop_listener
+  trap - INT TERM
+  now="$(date +%s)"
+  $tty && printf '\r\033[K'
+  case "$result" in ok) echo ok ;; fail) echo "failed: $fail_msg" ;; *) echo "failed: $st_label (no progress)" ;; esac \
+    > "$VM_DIR/provision-state" 2>/dev/null || true
+  case "$result" in
+    ok)
+      finish_stage
+      ok "Provisioning finished in $(fmt_dur $(( now - start )))" ;;
+    fail)
+      printf '  %s✗%s [%d/%d] %s failed: %s\n' "$c_red" "$c_off" "$st_i" "$st_n" "$st_label" "$fail_msg"
+      if [[ -n "$ip" ]]; then
+        echo "  Last log lines:"
+        ssh_ip "$ip" 'sudo tail -n 25 /var/log/macloud-provision.log' 2>/dev/null | sed 's/^/    /' || true
+      fi
+      warn "Fix the cause, then: ./macloud reprovision $VM_NAME   (full log: ./macloud logs $VM_NAME)"
+      return 1 ;;
+    timeout)
+      warn "Gave up waiting after $(fmt_dur "$timeout_s"). Current stage: $st_label. Run ./macloud doctor $VM_NAME to see why."
+      return 1 ;;
+  esac
+}
+
+cmd_wait() {
+  require_macos; require_utm
+  vm_exists || die "No UTM VM named '$VM_NAME'."
+  [[ "$(vm_status)" == "started" ]] || { log "Starting $VM_NAME"; "$UTMCTL" start "$VM_NAME"; }
+  log "Watching $VM_NAME (Ctrl-C stops watching; the VM keeps going)"
+  watch_progress && cmd_info
+}
+
+detach_seed_note() {
+  cat <<EOF
+${c_yel}Security note:${c_off} the setup disk (cloud-init seed) attached to the VM contains your
+provision.env (tokens/keys if you set any). After first boot you can remove it:
+  ./macloud stop ${VM_NAME}, then UTM → select '${VM_NAME}' → Edit → Drives → remove the small (~1 MB) second disk → Save.
+EOF
+}
+
+create_vm() {   # create the currently loaded node's VM
+  require_macos; require_utm
+  command -v qemu-img >/dev/null || die "qemu-img missing. Run: ./macloud host-setup"
+  vm_exists && die "A UTM VM named '$VM_NAME' already exists. Diagnose it: ./macloud doctor $VM_NAME — or remove it: ./macloud destroy $VM_NAME"
+  pick_host_interface
+  ensure_static_ip
+  ensure_tunnel_soft
+  if ! is_lts "$UBUNTU_VERSION"; then
+    warn "Ubuntu $UBUNTU_VERSION is an interim release: 9 months of updates, then you must upgrade the VM."
+    if [[ "$ROLE" == "controller" && "$INSTALL_COOLIFY" != "false" ]]; then
+      warn "Coolify's installer targets LTS releases; on $UBUNTU_VERSION it may refuse or need a manual install."
+    fi
+    confirm "Use Ubuntu $UBUNTU_VERSION anyway? (recommended: 26.04 LTS)" || die "Cancelled — set UBUNTU_VERSION=\"26.04\" in config.env"
+  fi
+  cat <<EOF
+About to create:
+  VM:       $VM_NAME  (hostname $VM_HOSTNAME, role $ROLE)
+  OS:       Ubuntu $UBUNTU_VERSION Server arm64
+  CPU/RAM:  $VM_CPUS cores / $VM_MEMORY_MB MiB      Disk: $VM_DISK_GB GB
+  Network:  $NET_MODE$( [[ $NET_MODE == bridged ]] && echo " on $HOST_INTERFACE ($(iface_label "$HOST_INTERFACE"), Mac IP $(ipconfig getifaddr "$HOST_INTERFACE"))" ), $IP_MODE$( [[ $IP_MODE == static ]] && echo " $STATIC_IP_CIDR via $GATEWAY" )
+  Extras:   coolify=$INSTALL_COOLIFY tailscale=$INSTALL_TAILSCALE cloudflared=$INSTALL_CLOUDFLARED ufw=$ENABLE_UFW
+EOF
+  confirm "Create this VM?" || die "Cancelled."
+  mkdir -p "$VM_DIR"
+  fetch_image
+  cmd_render_seed
+  build_seed_iso
+  build_disk
+  utm_create_vm
+  log "Starting VM"
+  "$UTMCTL" start "$VM_NAME"
+  log "Setting up the VM — live progress below (Ctrl-C stops watching; resume with ./macloud wait $VM_NAME)"
+  local wp=0
+  watch_progress || wp=1
+  local vip; vip="$(cat "$VM_DIR/ip" 2>/dev/null || true)"
+  if [[ -n "$vip" ]] && ! port_open "$vip" 22; then
+    warn "This Mac can't reach SSH on $vip — the VM's firewall may be blocking it. Run: ./macloud doctor $VM_NAME"
+  fi
+  detach_seed_note
+  if [[ "$wp" != 0 ]]; then
+    if $GUI_MODE; then die "$VM_NAME was created, but its setup didn't finish ($(provision_state)). Use \"Retry setup\" once the problem is fixed."
+    else die "$VM_NAME was created, but its setup didn't finish. Fix the cause, then: ./macloud reprovision $VM_NAME"; fi
+  fi
+}
+
+provision_state() {   # ok | failed: … | unknown — did the loaded VM's provisioning finish?
+  local f="$VM_DIR/provision-state" last
+  if [[ -s "$f" ]]; then head -1 "$f"; return 0; fi
+  # VMs from before this file existed: the last DONE/FAIL the VM reported
+  last="$(grep -E '^(DONE|FAIL)' "$VM_DIR/report.log" 2>/dev/null | tail -1 || true)"
+  case "$last" in DONE*) echo ok ;; FAIL*) echo "failed: ${last#FAIL }" ;; *) echo unknown ;; esac
+}
+
+wait_ssh() {   # wait_ssh [seconds] — until the loaded VM answers on SSH
+  local i ip n=$(( ${1:-300} / 5 ))
+  for ((i = 0; i < n; i++)); do
+    ip="$(resolve_ip 2>/dev/null || true)"
+    [[ -n "$ip" ]] && ssh_ip "$ip" true </dev/null >/dev/null 2>&1 && return 0
+    sleep 5
+  done
+  return 1
+}
+
+cmd_info() {
+  local ip; ip="$(resolve_ip || true)"
+  cat <<EOF
+
+${c_grn}${VM_NAME}${c_off}  status: $(vm_status)   ip: ${ip:-unknown}   mac: $(cat "$VM_DIR/mac" 2>/dev/null || echo '?')
+  SSH:      ./macloud ssh ${VM_NAME}   (user ${VM_USER}, key $KEY_FILE)
+EOF
+  if [[ "$ROLE" == "controller" && "$INSTALL_COOLIFY" != "false" && -n "$ip" ]]; then
+    if [[ -n "$COOLIFY_ADMIN_EMAIL" ]]; then
+      echo "  Coolify:  http://${ip}:8000   (login: ./macloud coolify admin, then ./macloud coolify login)"
+      [[ "$COOLIFY_ADMIN_PASSWORD" == "$(coolify_password_from "$VM_NAME")" || "$GRAFANA_ADMIN_PASSWORD" == "$VM_NAME" ]] && \
+        warn "Coolify/Grafana use passwords derived from the VM name. Change them before exposing either through Cloudflare."
+    else
+      echo "  Coolify:  http://${ip}:8000   ← create the admin account NOW (first visitor becomes admin)"
+    fi
+  fi
+  if [[ "$ROLE" == "controller" && "$MONITORING_STACK" != "false" && -n "$ip" ]]; then
+    echo "  Grafana:  http://${ip}:${GRAFANA_PORT}   (./macloud monitor password)"
+  fi
+  if [[ "$ROLE" == "worker" ]]; then
+    echo "  Role:     worker — apps are deployed here from Coolify on $CONTROL_NAME"
+  fi
+  if tunnel_api_mode && [[ -s "$(tunnel_id_file "$VM_NAME")" ]]; then
+    if grep -qxF "*.$(vm_domain)" "$STATE_DIR/tunnels/$VM_NAME.hosts" 2>/dev/null; then
+      echo "  Public:   https://$(vm_domain) and https://<anything>.$(vm_domain)   (apps on this VM)"
+    else
+      echo "  Public:   https://$(vm_domain)   (more: ./macloud expose ${VM_NAME} <hostname>)"
+    fi
+  elif [[ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]]; then
+    echo "  Public:   Cloudflare Tunnel (token) — hostnames are set in the Cloudflare dashboard"
+  fi
+  if [[ ! -f "$HOME/Library/LaunchAgents/com.macloud.node-exporter.plist" ]]; then
+    echo "  Mac agent: ./macloud monitor host-agent enable   (Mac + UTM metrics)"
+  fi
+  if [[ "$IP_MODE" == "dhcp" ]]; then
+    echo "  Tip:      reserve ${ip:-this IP} for MAC $(cat "$VM_DIR/mac" 2>/dev/null) in your router's DHCP settings."
+  fi
+}
+
+cmd_autostart() {
+  require_macos
+  local label="com.macloud.${VM_NAME}"
+  local plist="$HOME/Library/LaunchAgents/${label}.plist"
+  local uid; uid="$(id -u)"
+  case "${1:-}" in
+    enable)
+      mkdir -p "$HOME/Library/LaunchAgents" "$STATE_DIR/logs"
+      cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>${SCRIPT_PATH}</string>
+    <string>ensure-running</string>
+    <string>${VM_NAME}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict><key>MACLOUD_HOME</key><string>${CONF_DIR}</string></dict>
+  <key>StartInterval</key><integer>300</integer>
+  <key>StandardOutPath</key><string>${STATE_DIR}/logs/${VM_NAME}.log</string>
+  <key>StandardErrorPath</key><string>${STATE_DIR}/logs/${VM_NAME}.log</string>
+</dict>
+</plist>
+EOF
+      launchctl bootout "gui/$uid" "$plist" 2>/dev/null || true
+      launchctl bootstrap "gui/$uid" "$plist"
+      ok "Autostart enabled: VM starts at login and is checked every 5 minutes"
+      warn "Requires automatic login for this macOS user (see host-setup notes)."
+      ;;
+    disable)
+      launchctl bootout "gui/$uid" "$plist" 2>/dev/null || true
+      rm -f "$plist"; ok "Autostart disabled" ;;
+    *) die "Usage: ./macloud autostart <name> enable|disable" ;;
+  esac
+}
+
+cmd_ensure_running() {
+  require_utm
+  local s; s="$(vm_status)"
+  if [[ "$s" != "started" ]]; then
+    echo "$(date '+%F %T') $VM_NAME status=$s → starting"
+    open -ga UTM; sleep 5
+    if [[ "$s" == "paused" ]]; then "$UTMCTL" resume "$VM_NAME" 2>/dev/null || "$UTMCTL" start "$VM_NAME"
+    else "$UTMCTL" start "$VM_NAME"; fi
+  fi
+}
+
+cmd_reprovision() {
+  [[ "${TUNNEL_READY:-}" == 1 ]] || ensure_tunnel_soft
+  log "Pushing provision.sh + config to $VM_NAME and re-running it"
+  mkdir -p "$VM_DIR"
+  write_provision_env "$VM_DIR/provision.env"
+  ssh_vm 'sudo install -d -m 700 /etc/macloud && sudo tee /etc/macloud/provision.env >/dev/null && sudo chmod 600 /etc/macloud/provision.env' < "$VM_DIR/provision.env"
+  build_guest_bundle
+  ssh_vm 'sudo install -d /usr/local/share/macloud && sudo tee /usr/local/share/macloud/guest.tgz >/dev/null && cd /usr/local/share/macloud && sudo tar -xzf guest.tgz --no-same-owner && sudo install -m 755 provision.sh /usr/local/sbin/macloud-provision' < "$VM_DIR/guest.tgz"
+  local t=""; [[ -t 0 ]] && t="-t"
+  if SSH_EXTRA="$t" ssh_vm 'sudo bash -c "set -o pipefail; /usr/local/sbin/macloud-provision 2>&1 | tee -a /var/log/macloud-provision.log"'; then
+    echo ok > "$VM_DIR/provision-state"
+    ok "Provisioning finished on $VM_NAME"
+  else
+    echo "failed: see ./macloud logs $VM_NAME" > "$VM_DIR/provision-state"
+    die "Provisioning stopped on $VM_NAME (log above). Fix the cause and run it again."
+  fi
+  # a worker whose first setup failed was never added to Grafana/Coolify: do it now (idempotent)
+  if [[ "$ROLE" == "worker" ]]; then
+    local ip; ip="$(resolve_ip || true)"
+    if [[ -n "$ip" ]]; then monitor_register_node "$VM_NAME" "$ip"; coolify_register_node "$VM_NAME" "$ip"; fi
+  fi
+}
+
+
+# ---- monitoring: Mac host agent + UTM collector -------------------------------
+mac_name() {
+  local n="${MONITOR_MAC_NAME:-}"
+  [[ -n "$n" ]] || n="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+  echo "$n" | tr -c 'A-Za-z0-9._\n-' '-'
+}
+
+ip_to_int() { local a b c d; IFS=. read -r a b c d <<< "$1"; echo $(( (a << 24) | (b << 16) | (c << 8) | d )); }
+int_to_ip() { local n="$1"; echo "$(( (n >> 24) & 255 )).$(( (n >> 16) & 255 )).$(( (n >> 8) & 255 )).$(( n & 255 ))"; }
+ip_in_cidr() {   # ip_in_cidr <ip> <net/bits>
+  local ip="$1" net="${2%/*}" bits="${2#*/}" mask
+  [[ "$bits" =~ ^[0-9]+$ ]] || return 1
+  mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+  [[ $(( $(ip_to_int "$ip") & mask )) -eq $(( $(ip_to_int "$net") & mask )) ]]
+}
+lan_cidr_auto() {   # the Mac's own network, e.g. 192.168.0.0/24 — what the VM's firewall should trust
+  if [[ "$NET_MODE" == "shared" ]]; then echo "192.168.64.0/24"; return 0; fi
+  local ifc ip mask m bits=0 o
+  ifc="$(host_iface)"; ip="$(ipconfig getifaddr "$ifc" 2>/dev/null)"
+  mask="$(ipconfig getoption "$ifc" subnet_mask 2>/dev/null)"
+  [[ -n "$ip" && -n "$mask" ]] || return 1
+  m="$(ip_to_int "$mask")"
+  for ((o = 31; o >= 0; o--)); do (( (m >> o) & 1 )) && bits=$((bits + 1)); done
+  echo "$(int_to_ip $(( $(ip_to_int "$ip") & m )))/$bits"
+}
+effective_lan_cidr() {
+  if [[ "$LAN_CIDR" == "auto" ]]; then lan_cidr_auto || echo ""; else echo "$LAN_CIDR"; fi
+}
+
+host_iface() { if [[ "$HOST_INTERFACE" == "auto" ]]; then default_iface; else echo "$HOST_INTERFACE"; fi; }
+
+mac_host_addr() {
+  # Address the controller VM uses to reach this Mac's metrics agent
+  if [[ -n "${MONITOR_MAC_HOST:-}" && "$MONITOR_MAC_HOST" != "auto" ]]; then echo "$MONITOR_MAC_HOST"; return; fi
+  if [[ "$NET_MODE" == "shared" ]]; then echo "192.168.64.1"; return; fi
+  ipconfig getifaddr "$(host_iface)" 2>/dev/null || true
+}
+
+prom_escape() { printf '%s' "$1" | tr '"\\\n' "''_"; }
+
+# Writes $STATE_DIR/textfile/utm.prom for node_exporter's textfile collector.
+cmd_utm_metrics() {
+  local dir="$STATE_DIR/textfile"; mkdir -p "$dir"
+  local tmp="$dir/.utm.prom.$$" now utm_running=0 list="" vms="" procs=""
+  now="$(date +%s)"
+  pgrep -xq UTM && utm_running=1
+  # only query UTM if it's already running (never launch it from here)
+  if [[ $utm_running -eq 1 && -x "$UTMCTL" ]]; then
+    list="$("$UTMCTL" list 2>/dev/null || true)"
+  fi
+  # vms: "uuid<TAB>status<TAB>name" per line
+  vms="$(printf '%s\n' "$list" | awk 'NR>1 && NF>=3 {u=$1; s=$2; $1=""; $2=""; sub(/^ +/, ""); print u "\t" s "\t" $0}')"
+  # procs: "pid<TAB>cpu<TAB>rss_kb<TAB>backend<TAB>name"
+  procs="$(ps -axo pid=,pcpu=,rss=,command= | awk '
+    $4 ~ /(^|\/)awk$/ {next}
+    /com\.apple\.Virtualization\.VirtualMachine/ {print $1 "\t" $2 "\t" $3 "\tapple\t"; next}
+    /QEMULauncher|qemu-system-/ {n=""; for (i=4;i<NF;i++) if ($i=="-name") {n=$(i+1); sub(/,.*/, "", n)}; print $1 "\t" $2 "\t" $3 "\tqemu\t" n}')"
+
+  # If exactly one VM is running and there is exactly one VM process, they're the same VM.
+  local n_started n_procs only_started=""
+  n_started="$(printf '%s\n' "$vms" | awk -F'\t' '$2=="started"' | grep -c . || true)"
+  n_procs="$(printf '%s\n' "$procs" | grep -c . || true)"
+  if [[ "$n_started" -eq 1 && "$n_procs" -eq 1 ]]; then
+    only_started="$(printf '%s\n' "$vms" | awk -F'\t' '$2=="started" {print $3}')"
+  fi
+
+  local uuid status name up exp bundle bytes pid cpu rss backend pname swap
+  {
+    echo "# HELP macloud_utm_app_running 1 if the UTM app is running on this Mac"
+    echo "# TYPE macloud_utm_app_running gauge"
+    echo "macloud_utm_app_running $utm_running"
+    echo "# HELP macloud_utm_scrape_timestamp_seconds Last time the macloud UTM collector ran"
+    echo "# TYPE macloud_utm_scrape_timestamp_seconds gauge"
+    echo "macloud_utm_scrape_timestamp_seconds $now"
+    echo "# HELP macloud_mac_memory_free_percent macOS memory pressure level (kern.memorystatus_level, % free)"
+    echo "# TYPE macloud_mac_memory_free_percent gauge"
+    echo "macloud_mac_memory_free_percent $(sysctl -n kern.memorystatus_level 2>/dev/null || echo 0)"
+    swap="$(sysctl -n vm.swapusage 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="used") {v=$(i+2); u=substr(v,length(v)); v=substr(v,1,length(v)-1); m=(u=="G")?1073741824:(u=="M")?1048576:(u=="K")?1024:1; printf "%.0f", v*m}}')"
+    echo "# HELP macloud_mac_swap_used_bytes macOS swap in use"
+    echo "# TYPE macloud_mac_swap_used_bytes gauge"
+    echo "macloud_mac_swap_used_bytes ${swap:-0}"
+
+    if [[ -n "$vms" ]]; then
+      echo "# HELP utm_vm_up 1 if the UTM VM is in 'started' state"
+      echo "# TYPE utm_vm_up gauge"
+      while IFS=$'\t' read -r uuid status name; do
+        [[ -n "$uuid" ]] || continue
+        up=0; [[ "$status" == "started" ]] && up=1
+        echo "utm_vm_up{vm=\"$(prom_escape "$name")\",uuid=\"$uuid\"} $up"
+      done <<< "$vms"
+      echo "# HELP utm_vm_status UTM state of each VM (value is always 1; see status label)"
+      echo "# TYPE utm_vm_status gauge"
+      while IFS=$'\t' read -r uuid status name; do
+        [[ -n "$uuid" ]] || continue
+        echo "utm_vm_status{vm=\"$(prom_escape "$name")\",status=\"$(prom_escape "$status")\"} 1"
+      done <<< "$vms"
+      echo "# HELP utm_vm_expected 1 if macloud autostart is enabled for the VM (it should be running)"
+      echo "# TYPE utm_vm_expected gauge"
+      while IFS=$'\t' read -r uuid status name; do
+        [[ -n "$uuid" ]] || continue
+        exp=0; [[ -f "$HOME/Library/LaunchAgents/com.macloud.${name}.plist" ]] && exp=1
+        echo "utm_vm_expected{vm=\"$(prom_escape "$name")\"} $exp"
+      done <<< "$vms"
+      echo "# HELP utm_vm_disk_bytes Space the VM's .utm bundle actually uses on the Mac"
+      echo "# TYPE utm_vm_disk_bytes gauge"
+      while IFS=$'\t' read -r uuid status name; do
+        [[ -n "$uuid" ]] || continue
+        bundle="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents/${name}.utm"
+        [[ -d "$bundle" ]] || continue
+        bytes="$(du -sk "$bundle" 2>/dev/null | awk '{print $1 * 1024}')"
+        echo "utm_vm_disk_bytes{vm=\"$(prom_escape "$name")\"} ${bytes:-0}"
+      done <<< "$vms"
+    fi
+
+    if [[ -n "$procs" ]]; then
+      echo "# HELP utm_vm_process_cpu_percent CPU used by the VM's process on the Mac (% of one core)"
+      echo "# TYPE utm_vm_process_cpu_percent gauge"
+      while IFS=$'\t' read -r pid cpu rss backend pname; do
+        [[ -n "$pid" ]] || continue
+        [[ -n "$pname" ]] || pname="${only_started:-unknown}"
+        echo "utm_vm_process_cpu_percent{vm=\"$(prom_escape "$pname")\",backend=\"$backend\",pid=\"$pid\"} $cpu"
+      done <<< "$procs"
+      echo "# HELP utm_vm_process_rss_bytes Memory resident for the VM's process on the Mac"
+      echo "# TYPE utm_vm_process_rss_bytes gauge"
+      while IFS=$'\t' read -r pid cpu rss backend pname; do
+        [[ -n "$pid" ]] || continue
+        [[ -n "$pname" ]] || pname="${only_started:-unknown}"
+        echo "utm_vm_process_rss_bytes{vm=\"$(prom_escape "$pname")\",backend=\"$backend\",pid=\"$pid\"} $((rss * 1024))"
+      done <<< "$procs"
+    fi
+  } > "$tmp"
+  mv -f "$tmp" "$dir/utm.prom"
+}
+
+write_launch_agent() {   # <label> <interval|keepalive> <program args...>
+  local label="$1" mode="$2"; shift 2
+  local plist="$HOME/Library/LaunchAgents/${label}.plist" a
+  mkdir -p "$HOME/Library/LaunchAgents" "$STATE_DIR/logs"
+  {
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    echo '<plist version="1.0"><dict>'
+    echo "  <key>Label</key><string>${label}</string>"
+    echo '  <key>ProgramArguments</key><array>'
+    for a in "$@"; do echo "    <string>${a}</string>"; done
+    echo '  </array>'
+    echo '  <key>RunAtLoad</key><true/>'
+    echo "  <key>EnvironmentVariables</key><dict><key>MACLOUD_HOME</key><string>${CONF_DIR}</string></dict>"
+    if [[ "$mode" == "keepalive" ]]; then echo '  <key>KeepAlive</key><true/>'
+    else echo "  <key>StartInterval</key><integer>${mode}</integer>"; fi
+    echo "  <key>StandardOutPath</key><string>${STATE_DIR}/logs/${label}.log</string>"
+    echo "  <key>StandardErrorPath</key><string>${STATE_DIR}/logs/${label}.log</string>"
+    echo '</dict></plist>'
+  } > "$plist"
+  launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+}
+
+monitor_host_agent() {
+  require_macos
+  local uid; uid="$(id -u)"
+  case "${1:-}" in
+    enable)
+      command -v brew >/dev/null || die "Homebrew is required (https://brew.sh)"
+      command -v node_exporter >/dev/null || { log "Installing node_exporter"; brew install node_exporter; }
+      mkdir -p "$STATE_DIR/textfile"
+      cmd_utm_metrics
+      write_launch_agent com.macloud.node-exporter keepalive \
+        "$(command -v node_exporter)" "--web.listen-address=:9100" \
+        "--collector.textfile.directory=$STATE_DIR/textfile"
+      write_launch_agent com.macloud.utm-metrics 30 \
+        /bin/bash "$SCRIPT_PATH" utm-metrics
+      ok "Mac agent running: http://$(mac_host_addr || echo localhost):9100/metrics (host + UTM metrics)"
+      if /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null | grep -i enabled >/dev/null; then
+        warn "macOS firewall is on. Allow incoming connections for node_exporter when asked, or run:"
+        echo "     sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add $(command -v node_exporter) --unblockapp $(command -v node_exporter)"
+      fi
+      if control_is_remote; then
+        echo "  Register this Mac with the control VM (run where it lives):"
+        echo "     ./macloud monitor add mac $(mac_name) $(mac_host_addr || echo '<this-mac-ip>')"
+      fi
+      ;;
+    disable)
+      local l
+      for l in com.macloud.node-exporter com.macloud.utm-metrics; do
+        launchctl bootout "gui/$uid" "$HOME/Library/LaunchAgents/$l.plist" 2>/dev/null || true
+        rm -f "$HOME/Library/LaunchAgents/$l.plist"
+      done
+      ok "Mac agent stopped" ;;
+    *) die "Usage: ./macloud monitor host-agent enable|disable" ;;
+  esac
+}
+
+cmd_monitor() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    host-agent) monitor_host_agent "$@" ;;
+    add)
+      [[ $# -eq 3 ]] || die "Usage: ./macloud monitor add <vm|mac|url> <name> <host-or-url>"
+      ssh_vm "sudo macloud-targets add $(printf '%q ' "$@")" ;;
+    remove)
+      [[ $# -eq 2 ]] || die "Usage: ./macloud monitor remove <vm|mac|url> <name>"
+      ssh_vm "sudo macloud-targets remove $(printf '%q ' "$@")" ;;
+    list)     ssh_vm 'sudo macloud-targets list' ;;
+    status)
+      ssh_vm 'bash -s' <<'EOF'
+set -e
+echo "== Targets =="
+curl -fsS 127.0.0.1:9090/api/v1/targets | jq -r '
+  .data.activeTargets | sort_by(.labels.job)[] |
+  [ .labels.job, (.labels.node // .labels.mac // .labels.probe // .labels.instance),
+    (if .health == "up" then "UP" else "DOWN" end), (.lastError // "") ] | @tsv' |
+  awk -F'\t' '{printf "  %-13s %-24s %-5s %s\n", $1, $2, $3, $4}'
+echo
+echo "== Firing alerts =="
+curl -fsS 127.0.0.1:9090/api/v1/alerts | jq -r '
+  [.data.alerts[] | select(.state == "firing")] |
+  if length == 0 then "  none" else .[] | "  [\(.labels.severity)] \(.labels.alertname): \(.annotations.summary)" end'
+EOF
+      ;;
+    password) ssh_vm "sudo sed -n 's/^GF_SECURITY_ADMIN_USER=/user:     /p; s/^GF_SECURITY_ADMIN_PASSWORD=/password: /p' /opt/macloud-monitoring/.env" ;;
+    open)
+      local ip; ip="$(resolve_ip)" || die "VM IP not found"
+      echo "Grafana: http://${ip}:${GRAFANA_PORT}   (login: ./macloud monitor password)"
+      command -v open >/dev/null && open "http://${ip}:${GRAFANA_PORT}" ;;
+    tunnel)
+      echo "Prometheus → http://localhost:9090   Alertmanager → http://localhost:9093   (Ctrl-C to stop)"
+      SSH_EXTRA="-N -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093" ssh_vm ;;
+    *)
+      cat <<'EOF'
+Usage: ./macloud monitor <command>
+  host-agent enable|disable     Mac metrics + UTM collector (run on every Mac)
+  add vm  <name> <ip>           watch another VM        (run against the controller)
+  add mac <name> <ip>           watch another Mac
+  add url <name> <https://...>  uptime + TLS probe of a public URL
+  remove <vm|mac|url> <name>
+  list | status                 targets, health, firing alerts
+  open | password               Grafana URL and admin password
+  tunnel                        Prometheus/Alertmanager UIs on localhost
+EOF
+      exit 1 ;;
+  esac
+}
+
+# ---- Coolify: API helpers + commands (run with the controller's config) ------
+coolify_save_token() {   # coolify_save_token <token> — save, then check it against the API
+  mkdir -p "$STATE_DIR/coolify"; chmod 700 "$STATE_DIR/coolify"
+  ( umask 077; printf '%s' "$1" > "$(coolify_token_file)" )
+  local v
+  if ! v="$( (coolify_api GET /version) 2>&1)"; then
+    rm -f "$(coolify_token_file)"; warn "Coolify didn't accept the token: ${v##*xx }"; return 1
+  fi
+  ok "Connected to Coolify $(printf '%s' "$v" | jq -r . 2>/dev/null || printf '%s' "$v")"
+}
+
+coolify_token_remote() {   # the script coolify_auto_login runs on the control VM (as root)
+  cat <<'REMOTE'
+docker ps --format '{{.Names}}' 2>/dev/null | grep -qx coolify || { echo "MACLOUD_ERR=the coolify container isn't running yet"; exit 0; }
+f=$(mktemp)
+cat > "$f" <<'PHP'
+<?php
+// Loads Coolify's own code (no tinker needed) and creates an API token for macloud.
+try {
+    chdir('/var/www/html');
+    require '/var/www/html/vendor/autoload.php';
+    $app = require '/var/www/html/bootstrap/app.php';
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $u = App\Models\User::find(0) ?? App\Models\User::orderBy('id')->first();
+    if (!$u) { echo "MACLOUD_ERR=Coolify has no admin user yet\n"; exit(0); }
+    $team = 0;
+    try { $first = $u->teams()->first(); if ($first) { $team = $first->id; } } catch (Throwable $e) {}
+    $plain = Illuminate\Support\Str::random(40);
+    $t = $u->tokens()->forceCreate([
+        'name' => 'macloud', 'token' => hash('sha256', $plain), 'abilities' => ['root'], 'team_id' => $team,
+    ]);
+    try { $s = App\Models\InstanceSettings::get(); $s->is_api_enabled = true; $s->save(); } catch (Throwable $e) {}
+    echo "MACLOUD_TOKEN=" . $t->getKey() . "|" . $plain . "\n";
+} catch (Throwable $e) {
+    echo "MACLOUD_ERR=" . get_class($e) . ": " . str_replace("\n", " ", $e->getMessage()) . "\n";
+}
+PHP
+chmod 644 "$f"
+docker cp "$f" coolify:/tmp/macloud-token.php >/dev/null 2>&1 || { rm -f "$f"; echo "MACLOUD_ERR=couldn't copy the script into the coolify container"; exit 0; }
+rm -f "$f"
+# run as the app's own user when it exists, so no root-owned cache/log files are left behind
+docker exec -u www-data coolify php /tmp/macloud-token.php 2>&1 || docker exec coolify php /tmp/macloud-token.php 2>&1
+docker exec coolify rm -f /tmp/macloud-token.php >/dev/null 2>&1 || true
+REMOTE
+}
+
+coolify_auto_login() {   # create an API token for macloud inside Coolify (root admin) — no browser needed
+  local out tok err i last=""
+  log "Connecting macloud to Coolify's API"
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do
+    out="$(coolify_token_remote | ssh_control 'sudo bash -s' 2>&1 || true)"
+    tok="$(printf '%s\n' "$out" | sed -n 's/^MACLOUD_TOKEN=//p' | tail -1 | tr -d '\r')"
+    if [[ -n "$tok" ]]; then coolify_save_token "$tok"; return; fi
+    err="$(printf '%s\n' "$out" | sed -n 's/^MACLOUD_ERR=//p' | tail -1)"
+    [[ -n "$err" ]] || err="$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)"
+    if [[ "$err" != "$last" ]]; then log "Waiting for Coolify${err:+: $err}"; last="$err"; fi
+    sleep 10
+  done
+  warn "Couldn't create a Coolify API token automatically${err:+: $err}"
+  warn "Create one in Coolify (Keys & Tokens → API Tokens, permission root) and paste it in the app, or run ./macloud coolify login"
+  return 1
+}
+
+coolify_base() {
+  if [[ -n "${COOLIFY_URL:-}" ]]; then echo "${COOLIFY_URL%/}"; return; fi
+  local ip; ip="$(control_ip)"
+  [[ -n "$ip" ]] || die "Can't find the control VM ($CONTROL_NAME). Is it running? ./macloud list"
+  echo "http://${ip}:8000"
+}
+coolify_token_file() { echo "$STATE_DIR/coolify/${CONTROL_NAME}.token"; }
+coolify_token() {
+  local f; f="$(coolify_token_file)"
+  [[ -s "$f" ]] || die "No Coolify API token saved. Run: ./macloud coolify login"
+  cat "$f"
+}
+
+coolify_api() {   # coolify_api <METHOD> <path> [json]
+  local method="$1" path="$2" body="${3:-}" out code base tok
+  base="$(coolify_base)"; tok="$(coolify_token)"
+  local -a args=(-sS -X "$method" -H "Authorization: Bearer $tok" -H "Accept: application/json" -w '\n%{http_code}' --max-time "${COOLIFY_MAX_TIME:-60}")
+  [[ -n "${CF_ACCESS_CLIENT_ID:-}" ]] && args+=(-H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: ${CF_ACCESS_CLIENT_SECRET:-}")
+  [[ -n "$body" ]] && args+=(-H "Content-Type: application/json" --data "$body")
+  out="$(curl "${args[@]}" "$base/api/v1$path")" || die "Can't reach Coolify at $base"
+  code="${out##*$'\n'}"; out="${out%$'\n'*}"
+  if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
+    [[ "$code" == 404 && "$path" == /version ]] && warn "API may be off: Coolify → Settings → Advanced → API Access"
+    die "Coolify API $method $path → HTTP $code: ${out:0:300}"
+  fi
+  printf '%s' "$out"
+}
+
+coolify_api_code() {   # coolify_api_code <METHOD> <path> [json] — prints only the HTTP status (000 if unreachable)
+  local out
+  if out="$( (coolify_api "$@" >/dev/null) 2>&1)"; then echo 200; return 0; fi
+  out="$(printf '%s' "$out" | grep -o 'HTTP [0-9][0-9][0-9]' | head -1)"
+  echo "${out#HTTP }" | grep . || echo 000
+}
+
+cmd_coolify() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    admin)
+      ssh_vm 'sudo cat /etc/macloud/coolify-admin 2>/dev/null' \
+        || echo "No pre-created admin on this VM (COOLIFY_ADMIN_EMAIL wasn't set at install)."
+      echo "url=$(coolify_base)" ;;
+    login)
+      mkdir -p "$STATE_DIR/coolify"; chmod 700 "$STATE_DIR/coolify"
+      case "${1:-}" in
+        --auto)  coolify_auto_login || exit 1; log "Adding existing nodes to Coolify"; cmd_coolify_sync; return 0 ;;
+        --stdin) local t; IFS= read -r t || true; [[ -n "$t" ]] || die "No token on stdin."
+                 coolify_save_token "$t" || exit 1; log "Adding existing nodes to Coolify"; cmd_coolify_sync; return 0 ;;
+      esac
+      cat <<EOF
+1. Open $(coolify_base) and sign in (credentials: ./macloud coolify admin)
+2. Settings → Advanced → turn on "API Access"
+3. Keys & Tokens → API Tokens → create one for macloud
+   (permissions: root, or read + write + deploy). Copy it — it's shown once.
+EOF
+      local tok
+      read -r -s -p "Paste the API token (hidden): " tok; echo
+      [[ -n "$tok" ]] || die "No token entered."
+      ( umask 077; printf '%s' "$tok" > "$(coolify_token_file)" )
+      local v; v="$(coolify_api GET /version)" || { rm -f "$(coolify_token_file)"; exit 1; }
+      v="$(printf '%s' "$v" | jq -r . 2>/dev/null || printf '%s' "$v")"
+      ok "Connected to Coolify $v — token saved to $(coolify_token_file)"
+      log "Adding existing nodes to Coolify"; cmd_coolify_sync ;;
+    status)
+      echo "Coolify $(coolify_api GET /version | jq -r . 2>/dev/null) at $(coolify_base)"
+      echo; echo "== Servers =="
+      coolify_api GET /servers | jq -r '.[] | (.settings // .) as $st | [ .name, .ip, (if $st.is_reachable == true then "reachable" else "UNREACHABLE" end), ($st.is_usable | tostring), .uuid ] | @tsv' \
+        | awk -F'\t' '{printf "  %-20s %-16s %-12s usable=%-5s %s\n", $1, $2, $3, $4, $5}'
+      echo; echo "== Applications =="
+      cmd_coolify apps ;;
+    apps)
+      coolify_api GET /applications | jq -r '.[] | [ .name, (.status // "?"), (.build_pack // "?"), (.fqdn // "-"), .uuid ] | @tsv' \
+        | awk -F'\t' 'BEGIN {printf "  %-24s %-20s %-12s %-36s %s\n", "NAME", "STATUS", "BUILD", "DOMAIN", "UUID"}
+                     {printf "  %-24s %-20s %-12s %-36s %s\n", $1, $2, $3, substr($4,1,36), $5}' ;;
+    deploy)
+      local target="" tag="" force=false image_tag="" a
+      while [[ $# -gt 0 ]]; do
+        a="$1"
+        case "$a" in
+          --tag)       tag="${2:?}"; shift 2 ;;
+          --force)     force=true; shift ;;
+          --image-tag) image_tag="${2:?}"; shift 2 ;;
+          *)           target="$a"; shift ;;
+        esac
+      done
+      [[ -n "$target" || -n "$tag" ]] || die "Usage: ./macloud coolify deploy <app-uuid> [--force] [--image-tag sha-…] | --tag <tag>"
+      COOLIFY_URL="$(coolify_base)" COOLIFY_TOKEN="$(coolify_token)" \
+      COOLIFY_APP_UUID="$target" COOLIFY_TAG="$tag" COOLIFY_FORCE="$force" COOLIFY_IMAGE_TAG="$image_tag" \
+        bash "$SCRIPT_DIR/ci/coolify-deploy.sh" ;;
+    sync) cmd_coolify_sync ;;
+    add)   # add one VM to Coolify as a server (and start its proxy)
+      local n="${1:-}" ip
+      [[ -n "$n" ]] || die "Usage: ./macloud coolify add <vm>"
+      [[ "$n" != "$CONTROL_NAME" ]] || die "$CONTROL_NAME runs Coolify itself (it's Coolify's localhost server)"
+      [[ -s "$(coolify_token_file)" ]] || die "Coolify isn't connected yet: ./macloud coolify login"
+      load_node "$n"; vm_exists || die "$n doesn't exist. See ./macloud list"
+      ip="$(node_ip "$n")"; [[ -n "$ip" ]] || die "$n has no IP: is it running? ./macloud start $n"
+      log "Adding $n ($ip) to Coolify"
+      coolify_register_node "$n" "$ip" ;;
+    servers)   # JSON: Coolify's servers (name, ip, uuid, reachable); {"error":…} if Coolify can't be reached
+      local out
+      [[ -s "$(coolify_token_file)" ]] || { jq -nc '{error:"Coolify isn\u0027t connected"}'; return 0; }
+      if out="$(COOLIFY_MAX_TIME=8 coolify_api GET /servers 2>/dev/null)" && jq -e 'type == "array"' >/dev/null 2>&1 <<< "$out"; then
+        jq -c '{servers: [.[] | (.settings // {}) as $st
+                 | {name, ip, uuid, reachable: (($st.is_reachable // .is_reachable // false) == true),
+                    usable: (($st.is_usable // .is_usable // false) == true), validating: ((.is_validating // false) == true)}]}' <<< "$out"
+      else jq -nc '{error:"Coolify can\u0027t be reached"}'; fi ;;
+    url) coolify_base ;;
+    *)
+      cat <<'EOF'
+Usage: ./macloud coolify <command>     (Coolify on the control VM)
+  admin                         show the Coolify admin login + URL
+  login                         save an API token for the commands below
+  status                        version, servers, applications
+  add <vm>                      add one VM to Coolify as a server (starts its proxy)
+  servers                       Coolify's servers as JSON
+  apps                          list applications (name, status, domain, uuid)
+  deploy <app-uuid> [--force] [--image-tag sha-…]
+  deploy --tag <tag>            deploy every resource with a tag
+  sync                          add every node that isn't in Coolify yet as a server
+  url                           print the Coolify URL macloud uses
+EOF
+      exit 1 ;;
+  esac
+}
+
+# ---- network interface selection --------------------------------------------------
+default_iface() { route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}'; }
+iface_label() {   # "Wi-Fi", "Ethernet", "Thunderbolt Bridge"…
+  networksetup -listallhardwareports 2>/dev/null | awk -v d="$1" '/^Hardware Port:/ {sub(/^Hardware Port: /, ""); p=$0} $1=="Device:" && $2==d {print p; exit}'
+}
+pick_host_interface() {
+  # Bridged VMs need a host interface that is actually connected. "auto" = the one
+  # carrying the default route. A configured interface with no IPv4 falls back to it.
+  [[ "$NET_MODE" == "bridged" ]] || return 0
+  local want="$HOST_INTERFACE" def
+  def="$(default_iface)"
+  if [[ "$want" == "auto" || -z "$want" ]]; then
+    [[ -n "$def" ]] || die "No active network connection found on this Mac (no default route)."
+    HOST_INTERFACE="$def"
+  elif [[ -z "$(ipconfig getifaddr "$want" 2>/dev/null)" ]]; then
+    if [[ -n "$def" ]]; then
+      warn "$want ($(iface_label "$want")) has no network connection — bridging to $def ($(iface_label "$def")) instead."
+      warn "Set HOST_INTERFACE=\"auto\" (or \"$def\") in config.env to make this permanent."
+      HOST_INTERFACE="$def"
+    else
+      die "$want has no network connection and no other interface is active."
+    fi
+  fi
+  if [[ "$(iface_label "$HOST_INTERFACE")" == "Wi-Fi" ]]; then
+    warn "Bridging over Wi-Fi: some routers/APs drop traffic from the VM's own MAC address."
+    warn "If the VM gets no IP, use Ethernet, or NET_MODE=\"shared\" (fine with Cloudflare Tunnel on one Mac)."
+  fi
+}
+
+# ---- doctor: find out exactly why a VM isn't reachable --------------------------------
+cmd_doctor() {
+  require_macos; require_utm
+  local pass="${c_grn}✓${c_off}" fail="${c_red}✗${c_off}" info="${c_yel}•${c_off}" ip="" st def
+  echo "macloud doctor — $VM_NAME"
+  echo
+  # 1. UTM + VM state
+  if pgrep -xq UTM; then echo "  $pass UTM is running"; else echo "  $fail UTM is not running → open -a UTM"; fi
+  if vm_exists; then
+    st="$(vm_status)"
+    if [[ "$st" == "started" ]]; then echo "  $pass VM exists and is started"; else echo "  $fail VM is '$st' → ./macloud start $VM_NAME"; fi
+  else
+    echo "  $fail No UTM VM named '$VM_NAME' → ./macloud new-node $VM_NAME"; return 1
+  fi
+  # 2. host network
+  def="$(default_iface)"
+  echo "  $info Mac's active connection: ${def:-none} ($(iface_label "$def")) $(ipconfig getifaddr "$def" 2>/dev/null)"
+  if [[ "$NET_MODE" == "bridged" ]]; then
+    local cfg="${HOST_INTERFACE}"
+    if [[ "$cfg" == "auto" ]]; then
+      echo "  $pass Bridging: auto → ${def}"
+    elif [[ -z "$(ipconfig getifaddr "$cfg" 2>/dev/null)" ]]; then
+      echo "  $fail VM is bridged to $cfg ($(iface_label "$cfg")), which has NO network connection."
+      echo "      → This is why the VM can't get an IP. Fix: set HOST_INTERFACE=\"auto\" in config.env,"
+      echo "        then ./macloud destroy $VM_NAME && ./macloud new-node $VM_NAME"
+    else
+      echo "  $pass Bridged to $cfg ($(iface_label "$cfg")) $(ipconfig getifaddr "$cfg")"
+    fi
+  else
+    echo "  $info Shared (NAT) networking — VM is on 192.168.64.x"
+  fi
+  # 3. find the VM
+  echo "  $info VM MAC address: $(cat "$VM_DIR/mac" 2>/dev/null || echo unknown)"
+  ip="$(resolve_ip 2>/dev/null || true)"
+  if [[ -z "$ip" && "$NET_MODE" == "bridged" ]]; then
+    echo "  $info Scanning the local network for the VM's MAC (a few seconds)…"
+    lan_sweep; ip="$(arp_lookup || true)"
+  fi
+  if [[ -z "$ip" ]]; then
+    echo "  $fail VM not found on the network (no DHCP lease, ARP entry or mDNS name)."
+    echo "      Either it has no network (see the bridging line above) or it didn't boot."
+    echo "      → Open UTM, double-click '$VM_NAME': the console shows boot messages and its IP."
+    echo "      → If it shows a login prompt with an IP, run: echo <that-ip> > $VM_DIR/ip && ./macloud doctor $VM_NAME"
+    return 1
+  fi
+  echo "  $pass VM found at $ip"
+  # 4. reachability + SSH
+  if ping -c 1 -t 2 "$ip" >/dev/null 2>&1; then echo "  $pass Responds to ping"; else echo "  $info No ping reply (may be fine once the firewall is up)"; fi
+  if ! port_open "$ip" 22; then
+    local me; me="$(mac_host_addr)"
+    if [[ "$LAN_CIDR" != "auto" && -n "$LAN_CIDR" && -n "$me" ]] && ! ip_in_cidr "$me" "$LAN_CIDR"; then
+      echo "  $fail SSH port 22 doesn't answer: the VM's firewall only trusts LAN_CIDR=$LAN_CIDR,"
+      echo "      but this Mac is $me. Fix: set LAN_CIDR=\"auto\" in config.env, then"
+      echo "      ./macloud destroy $VM_NAME && ./macloud new-node $VM_NAME   (no SSH, so it can't be fixed in place)"
+    else
+      echo "  $fail SSH port 22 doesn't answer → still booting, sshd not running, or the VM's firewall."
+      echo "      Wait a minute and re-run; if it persists, check the UTM console."
+    fi
+    return 1
+  fi
+  echo "  $pass SSH port 22 is open"
+  local out
+  out="$(ssh -i "$KEY_FILE" -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=accept-new \
+          -o ConnectTimeout=6 -o BatchMode=yes "${VM_USER}@${ip}" 'echo OK' 2>&1)" || true
+  if [[ "$out" == *OK* ]]; then
+    echo "  $pass SSH login as $VM_USER works"
+    echo "$ip" > "$VM_DIR/ip"
+    local p; p="$(ssh_ip "$ip" 'cat /var/lib/macloud/progress 2>/dev/null; cloud-init status 2>/dev/null' 2>/dev/null || true)"
+    echo "  $info Setup state: $(echo "$p" | tr '\n' ' ')"
+    echo "      → Follow it live: ./macloud wait $VM_NAME"
+  elif [[ "$out" == *"Permission denied"* ]]; then
+    echo "  $fail SSH is up but rejects the macloud key."
+    echo "      → The VM booted WITHOUT its setup disk (cloud-init seed), so the '$VM_USER' user and key"
+    echo "        were never created. Fix: ./macloud destroy $VM_NAME && ./macloud new-node $VM_NAME"
+  else
+    echo "  $fail SSH login failed: $(echo "$out" | tail -1)"
+  fi
+}
+
+# ---- static IPs: automatic, incrementing allocation ---------------------------------
+# Each VM gets a fixed IP inside the VM (netplan), picked automatically:
+#   1. the IP this Mac already recorded for the VM name (re-create keeps its IP)
+#   2. otherwise STATIC_IP_BASE + (number at the end of the VM name − 1)
+#      cloud-node-01 → .20, cloud-node-02 → .21 … (same on every Mac, so no clashes)
+#   3. if that IP is taken (recorded for another VM, or answering on the network),
+#      the next free one upward.
+# Recorded in $STATE_DIR/static-ips ("<vm-name> <ip/prefix>"); see ./macloud ips.
+ip_registry() { echo "$STATE_DIR/static-ips"; }
+registry_get() { [[ -f "$(ip_registry)" ]] || return 0; awk -v n="$1" '$1 == n {print $2; exit}' "$(ip_registry)"; }
+registry_owner() { [[ -f "$(ip_registry)" ]] || return 0; awk -v ip="$1" '{split($2, a, "/")} a[1] == ip {print $1; exit}' "$(ip_registry)"; }
+registry_set() {
+  local f; f="$(ip_registry)"; mkdir -p "$STATE_DIR"; touch "$f"
+  awk -v n="$1" '$1 != n' "$f" > "$f.tmp" && echo "$1 $2" >> "$f.tmp" && mv "$f.tmp" "$f"
+}
+registry_del() {
+  local f; f="$(ip_registry)"; [[ -f "$f" ]] || return 0
+  awk -v n="$1" '$1 != n' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+default_gateway() {
+  if [[ "$NET_MODE" == "shared" ]]; then echo "192.168.64.1"; return; fi
+  route -n get default 2>/dev/null | awk '/gateway:/ {print $2; exit}'
+}
+
+ip_in_use() {   # something on the network answers for this IP (ping, or an ARP entry)
+  ping -c 1 -t 1 -W 500 -q "$1" >/dev/null 2>&1 && return 0
+  [[ "$(arp -n "$1" 2>/dev/null)" =~ \ at\ [0-9a-f]+:[0-9a-f]+: ]] && return 0
+  return 1
+}
+
+# Fills STATIC_IP_CIDR / GATEWAY / DNS_SERVERS for IP_MODE=static when set to "auto".
+ensure_static_ip() {
+  [[ "$IP_MODE" == "static" ]] || return 0
+  [[ "$GATEWAY" == "auto" || -z "$GATEWAY" ]] && GATEWAY="$(default_gateway)"
+  [[ -n "$GATEWAY" ]] || die "Couldn't detect your router (gateway). Set GATEWAY=\"x.x.x.x\" in config.env."
+  [[ "$DNS_SERVERS" == "auto" || -z "$DNS_SERVERS" ]] && DNS_SERVERS="${GATEWAY},1.1.1.1"
+  [[ "$STATIC_IP_CIDR" == "auto" || -z "$STATIC_IP_CIDR" ]] || return 0
+
+  local known; known="$(registry_get "$VM_NAME")"
+  if [[ -n "$known" ]]; then STATIC_IP_CIDR="$known"; return 0; fi
+
+  local cidr net bits mask lo hi base cand n i me owner
+  cidr="$(lan_cidr_auto)" || die "Couldn't work out this Mac's network for static IPs. Set STATIC_IP_CIDR in config.env."
+  net="${cidr%/*}"; bits="${cidr#*/}"
+  mask=$(( (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+  lo=$(( $(ip_to_int "$net") + 1 )); hi=$(( ($(ip_to_int "$net") | (~mask & 0xFFFFFFFF)) - 1 ))
+  if [[ "$STATIC_IP_BASE" == "auto" || -z "$STATIC_IP_BASE" ]]; then base=$(( $(ip_to_int "$net") + 20 ))
+  else base="$(ip_to_int "$STATIC_IP_BASE")"; fi
+  n="$(printf '%s' "$VM_NAME" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)$/\1/p')"
+  n=$(( 10#${n:-1} )); [[ "$n" -ge 1 ]] || n=1
+  cand=$(( base + n - 1 ))
+  [[ "$VM_NAME" == "$CONTROL_NAME" ]] && cand=$(( $(ip_to_int "$net") + 10 ))   # control VM: <network>.10
+  me="$(mac_host_addr)"
+  for (( i = 0; i < 200; i++, cand++ )); do
+    [[ "$cand" -ge "$lo" && "$cand" -le "$hi" ]] || continue
+    local ip; ip="$(int_to_ip "$cand")"
+    [[ "$ip" == "$me" || "$ip" == "$GATEWAY" ]] && continue
+    owner="$(registry_owner "$ip")"
+    [[ -n "$owner" && "$owner" != "$VM_NAME" ]] && continue
+    if ip_in_use "$ip"; then warn "$ip is already used on your network — trying the next one"; continue; fi
+    STATIC_IP_CIDR="$ip/$bits"
+    registry_set "$VM_NAME" "$STATIC_IP_CIDR"
+    ok "Static IP for $VM_NAME: $STATIC_IP_CIDR (gateway $GATEWAY)"
+    return 0
+  done
+  die "No free IP found from $(int_to_ip "$base") upward. Set STATIC_IP_CIDR or STATIC_IP_BASE in config.env."
+}
+
+cmd_ips() {
+  local f; f="$(ip_registry)"
+  if [[ ! -s "$f" ]]; then echo "No static IPs assigned on this Mac yet."; return 0; fi
+  printf '  %-22s %s\n' VM "STATIC IP"
+  sort -t. -k4,4n "$f" | awk '{printf "  %-22s %s\n", $1, $2}'
+}
+
+
+# ==== fleet: control VM + nodes by name ==============================================
+# Every VM has a small file nodes/<name>.env with only what differs from config.env.
+# The control VM ($CONTROL_NAME) runs Coolify and Prometheus/Grafana; it is created
+# automatically the first time a node needs it. Every VM has its own Cloudflare Tunnel.
+
+node_file() { echo "$CONF_DIR/nodes/$1.env"; }
+valid_node_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; }
+
+load_node() {   # load_node <name> — load config.env + nodes/<name>.env into the globals
+  local name="$1"
+  valid_node_name "$name" || die "Bad node name '$name' (letters, digits and -)"
+  CONFIG_FILE="$(node_file "$name")"
+  NODE_FALLBACK_NAME="$name"   # VMs from older macloud versions have no node file
+  load_config
+  NODE_FALLBACK_NAME=""
+}
+
+write_control_file() {
+  local f; f="$(node_file "$CONTROL_NAME")"
+  [[ -f "$f" ]] && return 0
+  mkdir -p "$CONF_DIR/nodes"
+  cat > "$f" <<EOF
+# $CONTROL_NAME — Coolify and Prometheus/Grafana (created by macloud)
+VM_NAME="$CONTROL_NAME"
+ROLE="controller"
+VM_CPUS=$CONTROL_CPUS
+VM_MEMORY_MB=$CONTROL_MEMORY_MB
+VM_DISK_GB=$CONTROL_DISK_GB
+EOF
+}
+
+all_node_names() {   # node files + VMs this Mac created (incl. ones without a node file), control first
+  local n
+  {
+    for n in "$CONF_DIR"/nodes/*.env; do if [[ -f "$n" ]]; then basename "$n" .env; fi; done
+    for n in "$STATE_DIR"/vms/*/; do if [[ -d "$n" ]]; then basename "$n"; fi; done
+  } 2>/dev/null | sort -u | awk -v c="$CONTROL_NAME" '$0 == c {print; next} {a[++k] = $0} END {for (i = 1; i <= k; i++) print a[i]}'
+}
+
+control_is_remote() { [[ -n "$CONTROL_HOST" && "$CONTROL_HOST" != "auto" ]]; }
+
+control_ip() {
+  if control_is_remote; then echo "$CONTROL_HOST"; return 0; fi
+  ( load_node "$CONTROL_NAME" >/dev/null 2>&1; resolve_ip ) 2>/dev/null
+}
+
+node_ip() { ( load_node "$1" >/dev/null 2>&1; resolve_ip ) 2>/dev/null; }
+
+ssh_control() {   # ssh_control <cmd> — on the control VM (stdin passes through)
+  local ip; ip="$(control_ip)"
+  [[ -n "$ip" ]] || { warn "Can't reach the control VM ($CONTROL_NAME)."; return 1; }
+  ssh_ip "$ip" "$@"
+}
+
+# ---- the Coolify fleet SSH key: lives on the control VM, public half goes on every node
+fleet_pubkey() {
+  ssh_control 'sudo bash -c "install -d -m 700 /root/.macloud-fleet
+    [ -f /root/.macloud-fleet/id_ed25519 ] || ssh-keygen -q -t ed25519 -N \"\" -C coolify-macloud-fleet -f /root/.macloud-fleet/id_ed25519
+    cat /root/.macloud-fleet/id_ed25519.pub"' 2>/dev/null
+}
+
+fleet_key_uuid() {   # register the fleet key in Coolify once (private key never leaves the VM)
+  local f="$STATE_DIR/coolify/${CONTROL_NAME}.fleet-key-uuid" tok out uuid
+  [[ -s "$f" ]] && { cat "$f"; return 0; }
+  tok="$(coolify_token)"
+  fleet_pubkey >/dev/null || return 1
+  out="$(ssh_control 'sudo bash -s' <<EOF
+set -euo pipefail
+body="\$(jq -n --rawfile k /root/.macloud-fleet/id_ed25519 '{name:"macloud-fleet", description:"SSH key for macloud nodes", private_key:\$k}')"
+curl -fsS -X POST -H 'Authorization: Bearer ${tok}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  --data "\$body" http://127.0.0.1:8000/api/v1/security/keys | jq -r .uuid
+EOF
+)" || return 1
+  uuid="$(printf '%s' "$out" | tail -1)"
+  [[ -n "$uuid" && "$uuid" != null ]] || return 1
+  mkdir -p "$STATE_DIR/coolify"; echo "$uuid" > "$f"; echo "$uuid"
+}
+
+worker_authorize_fleet() {   # worker_authorize_fleet <worker-ip> <pubkey>
+  printf '%s\n' "$2" | ssh_ip "$1" 'k="$(cat)"; sudo install -d -m 700 /root/.ssh; sudo touch /root/.ssh/authorized_keys
+    sudo grep -qF "$k" /root/.ssh/authorized_keys || echo "$k" | sudo tee -a /root/.ssh/authorized_keys >/dev/null'
+}
+
+coolify_servers_json() { ( (coolify_api GET /servers) 2>/dev/null || true ); }   # empty if Coolify is unreachable
+coolify_server_uuid_by_ip() { coolify_servers_json | jq -r --arg ip "$1" '.[]? | select(.ip == $ip) | .uuid' 2>/dev/null | head -1 || true; }
+coolify_server_uuid_for() {   # the loaded node's server in Coolify (the control VM is Coolify's "localhost")
+  if [[ "$ROLE" == "controller" ]]; then
+    coolify_servers_json | jq -r '.[]? | select(.ip == "host.docker.internal" or .name == "localhost") | .uuid' 2>/dev/null | head -1 || true
+  else coolify_server_uuid_by_ip "$1"; fi
+}
+
+proxy_running() {   # is Coolify's proxy (Traefik) container running on the loaded VM?
+  local r; r="$(ssh_vm 'sudo docker inspect -f "{{.State.Running}}" coolify-proxy 2>/dev/null' </dev/null 2>/dev/null || true)"
+  [[ "$r" == *true* ]]
+}
+
+coolify_server_field() {   # coolify_server_field <uuid> → "<reachable> <usable> <validating>"
+  (coolify_api GET "/servers/$1") 2>/dev/null | jq -r '(.settings // {}) as $s
+    | "\(($s.is_reachable // .is_reachable // false) == true) \(($s.is_usable // .is_usable // false) == true) \((.is_validating // false) == true)"' 2>/dev/null || true
+}
+coolify_server_ready() { [[ "$(coolify_server_field "$1")" == "true true "* ]]; }   # reachable and usable
+
+coolify_validate_server() {   # coolify_validate_server <uuid> — one validation at a time, wait for it, retry
+  # Uses the same job as Coolify's "Validate & configure" button (install=true: also sets up the proxy
+  # networks and starts the proxy; Docker is already installed by macloud so nothing is reinstalled).
+  local uuid="$1" attempt i st body logs code
+  for attempt in 1 2 3; do
+    body='{"install":true}'
+    for i in 1 2 3 4 5 6; do   # Coolify throttles validation requests: wait and ask again
+      code="$( (COOLIFY_MAX_TIME=20 coolify_api_code POST "/servers/$uuid/validate" "$body") 2>/dev/null || true)"
+      case "$code" in
+        2*) break ;;
+        403|422) body='{}' ;;           # token without the deploy right: plain validation
+        *) sleep 10 ;;
+      esac
+    done
+    [[ "$attempt" == 1 ]] && log "Coolify is validating $VM_NAME (SSH, Docker, proxy)…" || log "Validating $VM_NAME again (attempt $attempt of 3)"
+    sleep 5
+    for i in $(seq 1 60); do   # up to ~5 min: validation runs in the background in Coolify
+      st="$(coolify_server_field "$uuid")"
+      [[ "$st" == "true true false" ]] && { ok "Coolify validated $VM_NAME"; return 0; }
+      [[ "$st" == *" false" && $i -gt 2 ]] && break      # finished, but not usable
+      sleep 5
+    done
+    logs="$( (coolify_api GET "/servers/$uuid") 2>/dev/null | jq -r '.validation_logs // empty' 2>/dev/null \
+             | sed -e 's/<[^>]*>/ /g' -e 's/  */ /g' | head -c 400 || true)"
+    [[ -n "$logs" ]] && warn "Coolify: $logs"
+    sleep 15   # e.g. the very first SSH connection to a brand-new server failed: try again
+  done
+  warn "Coolify couldn't validate $VM_NAME. Check Coolify → Servers → $VM_NAME → Validate Server, or run: ./macloud coolify add $VM_NAME"
+  return 1
+}
+
+coolify_ensure_proxy() {   # coolify_ensure_proxy <server-uuid> — validated in Coolify, proxy (ports 80/443) running
+  local uuid="$1" i reach=""
+  [[ -n "$uuid" ]] || return 1
+  if proxy_running; then ok "Coolify proxy is running on $VM_NAME"; return 0; fi
+  # the proxy can only start once Coolify has validated the server (reachable and usable)
+  for i in $(seq 1 12); do
+    coolify_server_ready "$uuid" && { reach=true; break; }
+    [[ "$i" == 1 ]] && log "Waiting for Coolify to validate $VM_NAME"
+    sleep 5
+  done
+  if [[ "$reach" != true ]]; then
+    warn "Coolify hasn't validated $VM_NAME yet: Coolify → Servers → $VM_NAME → Validate Connection, then Proxy → Start"
+    return 1
+  fi
+  log "Starting Coolify's proxy (Traefik) on $VM_NAME"
+  ( coolify_api POST "/servers/$uuid/proxy/restart" '{}' >/dev/null ) 2>/dev/null \
+    || warn "Coolify didn't accept the proxy start request; waiting in case it's already starting"
+  for i in $(seq 1 36); do
+    if proxy_running; then ok "Coolify proxy is running on $VM_NAME (ports 80/443)"; return 0; fi
+    sleep 5
+  done
+  warn "Coolify's proxy didn't start on $VM_NAME: Coolify → Servers → $VM_NAME → Proxy → Start Proxy"
+  return 1
+}
+
+coolify_set_wildcard() {   # tell Coolify the loaded VM's wildcard domain (apps get <app>.<domain> URLs)
+  [[ -s "$(coolify_token_file)" ]] || return 0
+  grep -qxF "*.$(vm_domain)" "$STATE_DIR/tunnels/$VM_NAME.hosts" 2>/dev/null || return 0
+  local uuid; uuid="$(coolify_server_uuid_for "$1" || true)"; [[ -n "$uuid" ]] || return 0
+  if ( coolify_api PATCH "/servers/$uuid" "$(jq -nc --arg w "https://$(vm_domain)" '{wildcard_domain: $w}')" >/dev/null ) 2>/dev/null; then
+    ok "Coolify: new apps on $VM_NAME get https://<app>.$(vm_domain)"
+  else
+    warn "Set it by hand: Coolify → Servers → $VM_NAME → Wildcard Domain = https://$(vm_domain)"
+  fi
+}
+
+coolify_register_node() {   # coolify_register_node <name> <ip>
+  local name="$1" ip="$2" pub key existing body uuid
+  if [[ ! -s "$(coolify_token_file)" ]]; then
+    warn "$name isn't in Coolify yet: run ./macloud coolify login once, then ./macloud coolify sync"; return 0
+  fi
+  existing="$(coolify_server_uuid_by_ip "$ip" || true)"
+  if [[ -n "$existing" ]]; then
+    if coolify_server_ready "$existing"; then ok "$name is already a Coolify server (validated)"
+    else log "$name is in Coolify but not validated yet"; coolify_validate_server "$existing" || true; fi
+    coolify_set_wildcard "$ip"
+    proxy_running || coolify_ensure_proxy "$existing" || true
+    return 0
+  fi
+  pub="$(fleet_pubkey)" || { warn "Couldn't read the fleet key from $CONTROL_NAME"; return 0; }
+  worker_authorize_fleet "$ip" "$pub" || { warn "Couldn't install the Coolify key on $name"; return 0; }
+  key="$(fleet_key_uuid)" || { warn "Couldn't register the fleet key in Coolify (token needs root/write)"; return 0; }
+  body="$(jq -nc --arg n "$name" --arg ip "$ip" --arg k "$key" \
+    '{name:$n, description:"macloud node", ip:$ip, port:22, user:"root", private_key_uuid:$k, proxy_type:"traefik", instant_validate:false}')"
+  uuid="$( (coolify_api POST /servers "$body" | jq -r '.uuid // empty') 2>/dev/null)"
+  if [[ -n "$uuid" ]]; then
+    ok "Added $name to Coolify as a server ($ip)"
+    coolify_validate_server "$uuid" || true
+    coolify_set_wildcard "$ip"
+    coolify_ensure_proxy "$uuid" || true
+  else
+    warn "Coolify didn't accept $name as a server; check ./macloud coolify status"
+  fi
+}
+
+coolify_deregister_node() {   # best effort
+  [[ -s "$(coolify_token_file)" ]] || return 0
+  local uuid; uuid="$(coolify_server_uuid_by_ip "$1" 2>/dev/null || true)"
+  if [[ -z "$uuid" ]]; then
+    coolify_servers_json | jq -e 'type == "array"' >/dev/null 2>&1 \
+      || warn "Coolify isn't reachable: remove $2 under Coolify → Servers yourself"
+    return 0
+  fi
+  if ( coolify_api DELETE "/servers/$uuid" >/dev/null ) 2>/dev/null; then ok "Removed $2 from Coolify"
+  else warn "Couldn't remove $2 from Coolify (it may still run apps) — remove it under Servers"; fi
+}
+
+monitor_register_node() {   # monitor_register_node <name> <ip>  (uses the loaded node's INSTALL_CLOUDFLARED)
+  if [[ "$INSTALL_CLOUDFLARED" == "true" ]]; then
+    ssh_control "sudo macloud-targets add tunnel $(printf '%q' "$1") $(printf '%q' "$2")" >/dev/null 2>&1 || true
+  fi
+  if ssh_control "sudo macloud-targets add vm $(printf '%q' "$1") $(printf '%q' "$2")" >/dev/null 2>&1; then
+    ok "Added $1 to monitoring"
+  else
+    warn "Couldn't add $1 to monitoring (control VM unreachable?) — later: ./macloud monitor add vm $1 $2"
+  fi
+}
+monitor_deregister_node() {
+  ssh_control "sudo macloud-targets remove tunnel $(printf '%q' "$1")" >/dev/null 2>&1 || true
+  ssh_control "sudo macloud-targets remove vm $(printf '%q' "$1")" >/dev/null 2>&1 && ok "Removed $1 from monitoring" || true
+}
+
+# ---- create the control VM on first use ----------------------------------------------
+ensure_control() {
+  if control_is_remote; then
+    port_open "$CONTROL_HOST" 22 || warn "Control VM at $CONTROL_HOST (CONTROL_HOST) isn't answering on SSH."
+    return 0
+  fi
+  require_macos; require_utm
+  write_control_file
+  if ( load_node "$CONTROL_NAME"; vm_exists ); then
+    (
+      load_node "$CONTROL_NAME"
+      [[ "$(vm_status)" == "started" ]] || { log "Starting $CONTROL_NAME"; "$UTMCTL" start "$VM_NAME"; }
+      local st; st="$(provision_state)"
+      if [[ "$st" != ok && "$st" != unknown ]]; then
+        log "$CONTROL_NAME's setup didn't finish last time ($st) — continuing it"
+        wait_ssh 300 || die "$CONTROL_NAME doesn't answer on SSH. Run: ./macloud doctor $CONTROL_NAME"
+        cmd_reprovision
+      fi
+    )
+    return 0
+  fi
+  echo
+  log "macloud's control VM '$CONTROL_NAME' (Coolify, Grafana/Prometheus) doesn't exist yet."
+  $GUI_MODE || confirm "Create it now ($CONTROL_CPUS CPU, $((CONTROL_MEMORY_MB / 1024)) GB RAM, $CONTROL_DISK_GB GB disk)?" \
+    || die "The control VM is needed for Coolify and monitoring. Re-run when ready."
+  (
+    load_node "$CONTROL_NAME"
+    ASSUME_YES=true create_vm
+    cmd_autostart enable >/dev/null 2>&1 && ok "Autostart enabled for $CONTROL_NAME (needs automatic login — see host-setup)"
+  )
+  if [[ ! -f "$HOME/Library/LaunchAgents/com.macloud.node-exporter.plist" ]]; then
+    log "Enabling the Mac's metrics agent (host + UTM metrics for Grafana)"
+    ( monitor_host_agent enable ) || warn "Mac agent not enabled — later: ./macloud monitor host-agent enable"
+  fi
+  ( load_node "$CONTROL_NAME"; cmd_info )
+}
+
+# ---- new-node: the one way to add a VM -----------------------------------------------
+cmd_new_node() {   # ./macloud new-node <name> [--domain d] [--cpus n] [--memory GB] [--disk GB]
+  # A Cloudflare token only for this VM comes from MACLOUD_CF_TOKEN (environment, never argv).
+  local name="" domain="" cpus="" mem="" disk="" a
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --domain)   domain="${2:-}"; shift 2 ;;
+      --domain=*) domain="${1#*=}"; shift ;;
+      --cpus)     cpus="${2:-}"; shift 2 ;;
+      --memory)   mem="${2:-}"; shift 2 ;;
+      --disk)     disk="${2:-}"; shift 2 ;;
+      -*) die "Unknown option $1" ;;
+      *) name="$1"; shift ;;
+    esac
+  done
+  [[ -z "$cpus" || "$cpus" =~ ^[0-9]+$ ]] || die "--cpus must be a number"
+  [[ -z "$mem"  || "$mem"  =~ ^[0-9]+$ ]] || die "--memory is in GB, e.g. --memory 32"
+  [[ -z "$disk" || "$disk" =~ ^[0-9]+$ ]] || die "--disk is in GB, e.g. --disk 500"
+  valid_node_name "$name" || die "Usage: ./macloud new-node <name> [--domain app1.com]    e.g. ./macloud new-node cloud-node-01 --domain app1.com"
+  [[ "$name" == "$CONTROL_NAME" ]] && die "$CONTROL_NAME is created automatically. Pick another name."
+  if [[ -n "$domain" ]]; then
+    valid_hostname "$domain" || die "Not a valid domain: $domain"
+    a="$(domain_owner "$domain" "$name")"; [[ -z "$a" ]] || die "$domain is already the domain of $a. Each VM needs its own domain."
+  fi
+  ensure_control
+  local f; f="$(node_file "$name")"
+  if [[ ! -f "$f" ]]; then
+    NEW_NODE_FILE="$f"   # removed again if the VM never gets created (bad domain/token…)
+    trap 'if [[ -n "${NEW_NODE_FILE:-}" ]] && ! vm_exists; then rm -f "$NEW_NODE_FILE"; fi' EXIT
+    mkdir -p "$CONF_DIR/nodes"
+    printf '# %s — only what differs from ../config.env (everything else is inherited)\nVM_NAME="%s"\nROLE="worker"\n' "$name" "$name" > "$f"
+    chmod 600 "$f"
+    ok "Created nodes/$name.env"
+  fi
+  [[ -n "$domain" ]] && set_node_domain "$name" "$domain"
+  [[ -n "$cpus" ]] && set_node_var "$f" VM_CPUS "$cpus"
+  [[ -n "$mem"  ]] && set_node_var "$f" VM_MEMORY_MB "$((mem * 1024))"
+  [[ -n "$disk" ]] && set_node_var "$f" VM_DISK_GB "$disk"
+  [[ -n "${MACLOUD_CF_TOKEN:-}" ]] && set_node_var "$f" CLOUDFLARE_API_TOKEN "$MACLOUD_CF_TOKEN" && chmod 600 "$f"
+  [[ -n "${MACLOUD_CF_ACCOUNT:-}" ]] && set_node_var "$f" CLOUDFLARE_ACCOUNT_ID "$MACLOUD_CF_ACCOUNT"
+  if [[ -z "${MACLOUD_CF_TOKEN:-}" ]] && ! grep -q '^[[:space:]]*CLOUDFLARE_API_TOKEN=' "$f"; then
+    # "same account as the control VM": if the control VM has its own token (nodes/<control>.env),
+    # the new VM uses that one too (otherwise it would inherit config.env's, possibly another account)
+    local ctl_cf; ctl_cf="$(control_own_cf)"
+    if [[ -n "$(sed -n 1p <<< "$ctl_cf")" ]]; then
+      set_node_var "$f" CLOUDFLARE_API_TOKEN "$(sed -n 1p <<< "$ctl_cf")"; chmod 600 "$f"
+      [[ -n "$(sed -n 2p <<< "$ctl_cf")" ]] && set_node_var "$f" CLOUDFLARE_ACCOUNT_ID "$(sed -n 2p <<< "$ctl_cf")"
+    fi
+  fi
+  load_node "$name"
+  [[ -n "$TUNNEL_DOMAIN" ]] || warn "$name has no domain: it won't be reachable from the internet (add one later: ./macloud domain $name <domain>)"
+  vm_exists && die "$name already exists. See ./macloud list"
+  # the Coolify fleet key goes onto the node at first boot (so Coolify can manage it)
+  if [[ -z "$COOLIFY_SSH_PUBKEY" ]]; then COOLIFY_SSH_PUBKEY="$(fleet_pubkey || true)"; fi
+  create_vm
+  NEW_NODE_FILE=""
+  cmd_autostart enable >/dev/null 2>&1 && ok "Autostart enabled for $name"
+  local ip; ip="$(resolve_ip || true)"
+  if [[ -n "$ip" && "$ROLE" == "worker" ]]; then
+    monitor_register_node "$name" "$ip"
+    coolify_register_node "$name" "$ip"
+  fi
+  ev --arg vm "$name" --arg ip "${ip:-}" '{t:"created", vm:$vm, ip:$ip}'
+  cmd_info
+}
+
+control_own_cf() {   # the control VM's own Cloudflare token and account ID (2 lines; empty if it has none)
+  local cf; cf="$(node_file "$CONTROL_NAME")"
+  [[ -f "$cf" ]] || return 0
+  # shellcheck disable=SC1090
+  ( set +u; CLOUDFLARE_API_TOKEN=""; CLOUDFLARE_ACCOUNT_ID=""; source "$cf" >/dev/null 2>&1
+    printf '%s\n%s\n' "$CLOUDFLARE_API_TOKEN" "$CLOUDFLARE_ACCOUNT_ID" )
+}
+
+set_node_var() {   # set_node_var <file> <KEY> <value> — replace or append KEY="value"
+  local f="$1" k="$2" v="$3" esc
+  esc="$(printf '%s' "$v" | sed 's/[\\"$`]/\\&/g')"
+  [[ -f "$f" ]] || { mkdir -p "$(dirname "$f")"; : > "$f"; }
+  awk -v k="$k" -v line="$k=\"$esc\"" '
+    $0 ~ "^[[:space:]]*" k "=" { if (!done) print line; done = 1; next }
+    { print } END { if (!done) print line }' "$f" > "$f.tmp.$$" && cat "$f.tmp.$$" > "$f" && rm -f "$f.tmp.$$"
+}
+del_node_var() {   # del_node_var <file> <KEY>
+  local f="$1" k="$2"
+  [[ -f "$f" ]] || return 0
+  awk -v k="$k" '$0 !~ "^[[:space:]]*" k "=" { print }' "$f" > "$f.tmp.$$" && cat "$f.tmp.$$" > "$f" && rm -f "$f.tmp.$$"
+}
+set_node_domain() {   # set_node_domain <vm> <domain> — TUNNEL_DOMAIN in nodes/<vm>.env
+  set_node_var "$(node_file "$1")" TUNNEL_DOMAIN "$2"
+  del_node_var "$(node_file "$1")" VM_DOMAIN
+}
+
+cmd_domain() {   # ./macloud domain <vm> [new-domain] [--force]  — show or change a VM's domain
+  local new="" owner a had_tunnel=false
+  for a in "$@"; do case "$a" in --force) TUNNEL_FORCE=force ;; *) new="$a" ;; esac; done
+  if [[ -z "$new" ]]; then echo "$VM_NAME: $(vm_domain || true)"; return 0; fi
+  valid_hostname "$new" || die "Not a valid domain: $new"
+  owner="$(domain_owner "$new" "$VM_NAME")"; [[ -z "$owner" ]] || die "$new is already the domain of $owner."
+  [[ "$VM_NAME" == "$CONTROL_NAME" ]] && write_control_file
+  [[ -f "$(node_file "$VM_NAME")" ]] || die "$VM_NAME has no node file; recreate it with ./macloud new-node"
+  # Another Cloudflare account for this VM: MACLOUD_CF_TOKEN / MACLOUD_CF_ACCOUNT (environment, never argv)
+  if [[ -n "${MACLOUD_CF_TOKEN:-}" && "$MACLOUD_CF_TOKEN" != "$CLOUDFLARE_API_TOKEN" ]]; then
+    if [[ -s "$(tunnel_id_file "$VM_NAME")" ]]; then
+      # the old tunnel lives in the old account: remove it there, a new one is created in the new account
+      log "Moving $VM_NAME to another Cloudflare account: removing its tunnel from the old account"
+      tunnel_teardown "$VM_NAME" || true
+      rm -f "$(tunnel_id_file "$VM_NAME")" "$STATE_DIR/tunnels/$VM_NAME.hosts"
+    fi
+    local nf; nf="$(node_file "$VM_NAME")"
+    set_node_var "$nf" CLOUDFLARE_API_TOKEN "$MACLOUD_CF_TOKEN"
+    if [[ -n "${MACLOUD_CF_ACCOUNT:-}" ]]; then set_node_var "$nf" CLOUDFLARE_ACCOUNT_ID "$MACLOUD_CF_ACCOUNT"
+    else del_node_var "$nf" CLOUDFLARE_ACCOUNT_ID; fi
+    chmod 600 "$nf"
+    CLOUDFLARE_API_TOKEN="$MACLOUD_CF_TOKEN"; CLOUDFLARE_ACCOUNT_ID="${MACLOUD_CF_ACCOUNT:-}"
+    ok "Saved $VM_NAME's own Cloudflare token in nodes/$VM_NAME.env"
+  fi
+  [[ -s "$(tunnel_id_file "$VM_NAME")" ]] && had_tunnel=true
+  set_node_domain "$VM_NAME" "$new"
+  TUNNEL_DOMAIN="$new"
+  tunnel_api_mode || die "Saved, but no Cloudflare API token: set CLOUDFLARE_API_TOKEN in nodes/$VM_NAME.env or config.env."
+  ensure_tunnel     # an existing tunnel keeps its token: only routes + DNS change, the VM keeps running
+  if ! $had_tunnel && vm_exists; then
+    # first API-managed tunnel for this VM: its connector needs the new token
+    del_node_var "$(node_file "$VM_NAME")" CLOUDFLARE_TUNNEL_TOKEN
+    if [[ "$(vm_status)" == "started" ]]; then
+      log "Installing the tunnel connector on $VM_NAME"
+      ( TUNNEL_READY=1 cmd_reprovision ) || warn "Couldn't update $VM_NAME yet; retry: ./macloud reprovision $VM_NAME"
+    else
+      warn "$VM_NAME is stopped. Start it, then: ./macloud reprovision $VM_NAME"
+    fi
+  fi
+  local ip; ip="$(resolve_ip || true)"; [[ -n "$ip" ]] && coolify_set_wildcard "$ip"
+  return 0
+}
+
+# ---- Coolify + Grafana dashboards on the internet (control VM) -------------------------------
+admin_logins_remote() {   # admin_logins_remote <base64 json> — check/change the admin passwords (run as root on the control VM)
+  # Input (never on a command line): {grafana_port, grafana_default, coolify_default, grafana_new, coolify_new}
+  printf 'IN=%s\n' "$1"
+  cat <<'REMOTE'
+in="$(printf '%s' "$IN" | base64 -d)"; unset IN
+j() { jq -r --arg k "$1" '.[$k] // ""' <<< "$in"; }
+gport="$(j grafana_port)"; gdef="$(j grafana_default)"; gnew="$(j grafana_new)"
+envf=/opt/macloud-monitoring/.env
+if [ -f "$envf" ]; then
+  u="$(sed -n 's/^GF_SECURITY_ADMIN_USER=//p' "$envf")"; cur="$(sed -n 's/^GF_SECURITY_ADMIN_PASSWORD=//p' "$envf")"
+  base="http://127.0.0.1:${gport:-3300}"
+  if [ -n "$gnew" ]; then
+    body="$(jq -nc --arg o "$cur" --arg n "$gnew" '{oldPassword: $o, newPassword: $n, confirmNew: $n}')"
+    if printf '%s' "$body" | curl -fsS -u "$u:$cur" -X PUT -H 'Content-Type: application/json' --data @- "$base/api/user/password" >/dev/null 2>&1 \
+       || curl -fsS -o /dev/null -u "$u:$gnew" "$base/api/user" 2>/dev/null; then
+      { grep -v '^GF_SECURITY_ADMIN_PASSWORD=' "$envf"; printf 'GF_SECURITY_ADMIN_PASSWORD=%s\n' "$gnew"; } > "$envf.tmp" && cat "$envf.tmp" > "$envf"; rm -f "$envf.tmp"
+      echo "SET_GRAFANA=ok"
+    else echo "SET_GRAFANA=Grafana didn't accept the change (is Grafana running?)"; fi
+  fi
+  if curl -fsS -o /dev/null -u "$u:$gdef" "$base/api/user" 2>/dev/null; then echo "GRAFANA=default"
+  elif curl -fsS -o /dev/null "$base/api/health" 2>/dev/null; then echo "GRAFANA=custom"
+  else echo "GRAFANA=unknown"; fi
+else echo "GRAFANA=missing"; fi
+
+if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx coolify; then
+  d="$(mktemp -d)"; chmod 700 "$d"
+  jq -c '{check: .coolify_default, new: .coolify_new}' <<< "$in" > "$d/in.json"
+  cat > "$d/pw.php" <<'PHP'
+<?php
+try {
+    chdir('/var/www/html');
+    require '/var/www/html/vendor/autoload.php';
+    $app = require '/var/www/html/bootstrap/app.php';
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $in = json_decode(file_get_contents('/tmp/macloud-pw.json'), true);
+    @unlink('/tmp/macloud-pw.json');
+    $u = App\Models\User::find(0) ?? App\Models\User::orderBy('id')->first();
+    if (!$u) { echo "COOLIFY=missing\n"; exit(0); }
+    if (($in['new'] ?? '') !== '') {
+        $u->forceFill(['password' => Illuminate\Support\Facades\Hash::make($in['new'])])->save();
+        echo "SET_COOLIFY=ok\n";
+        echo "COOLIFY_EMAIL=" . $u->email . "\n";
+    }
+    echo Illuminate\Support\Facades\Hash::check($in['check'] ?? '', $u->password) ? "COOLIFY=default\n" : "COOLIFY=custom\n";
+} catch (Throwable $e) {
+    echo "COOLIFY=unknown\nCOOLIFY_ERR=" . str_replace("\n", " ", $e->getMessage()) . "\n";
+}
+PHP
+  chmod 644 "$d/pw.php"
+  docker cp "$d/in.json" coolify:/tmp/macloud-pw.json >/dev/null 2>&1
+  docker cp "$d/pw.php" coolify:/tmp/macloud-pw.php >/dev/null 2>&1
+  rm -rf "$d"
+  docker exec coolify sh -c 'chown www-data /tmp/macloud-pw.json 2>/dev/null; chmod 600 /tmp/macloud-pw.json' >/dev/null 2>&1 || true
+  out="$(docker exec -u www-data coolify php /tmp/macloud-pw.php 2>&1 || docker exec coolify php /tmp/macloud-pw.php 2>&1)"
+  docker exec coolify rm -f /tmp/macloud-pw.php /tmp/macloud-pw.json >/dev/null 2>&1 || true
+  printf '%s\n' "$out" | grep -E '^(SET_COOLIFY|COOLIFY|COOLIFY_EMAIL|COOLIFY_ERR)=' || echo "COOLIFY=unknown"
+  cnew="$(j coolify_new)"
+  if [ -n "$cnew" ] && printf '%s\n' "$out" | grep -qx 'SET_COOLIFY=ok' && [ -f /etc/macloud/coolify-admin ]; then
+    { grep -v '^password=' /etc/macloud/coolify-admin; printf 'password=%s\n' "$cnew"; } > /etc/macloud/coolify-admin.tmp \
+      && cat /etc/macloud/coolify-admin.tmp > /etc/macloud/coolify-admin; rm -f /etc/macloud/coolify-admin.tmp
+  fi
+else echo "COOLIFY=missing"; fi
+REMOTE
+}
+
+admin_logins() {   # admin_logins [grafana-new] [coolify-new] → KEY=value lines (loaded control node)
+  local in
+  in="$(jq -nc --arg gp "${GRAFANA_PORT:-3300}" --arg gd "$VM_NAME" --arg cd "$(coolify_password_from "$VM_NAME")" \
+        --arg gn "${1:-}" --arg cn "${2:-}" \
+        '{grafana_port: $gp, grafana_default: $gd, coolify_default: $cd, grafana_new: $gn, coolify_new: $cn}' | base64 | tr -d '\n')"
+  admin_logins_remote "$in" | ssh_vm 'sudo bash -s' 2>/dev/null || true
+}
+
+admin_password_ok() {   # 12+ characters, upper + lower + digit + symbol, no spaces/quotes/$/\/#
+  local p="$1"
+  [[ ${#p} -ge 12 ]] && coolify_password_ok "$p" && [[ "$p" != *[[:space:]\'\"\$\\\`#]* ]] && [[ "$p" != *"$VM_NAME"* ]]
+}
+
+coolify_realtime_remote() {   # on|off <realtime-host> — Coolify's realtime server through the tunnel
+  printf 'MODE=%q\nRT=%q\n' "$1" "$2"
+  cat <<'REMOTE'
+cd /data/coolify/source 2>/dev/null || { echo "no Coolify"; exit 0; }
+orig=/etc/macloud/coolify-pusher.orig
+install -d -m 700 /etc/macloud
+[ -f "$orig" ] || grep -E '^PUSHER_(HOST|PORT)=' .env > "$orig" 2>/dev/null || true
+before="$(grep -E '^PUSHER_(HOST|PORT)=' .env 2>/dev/null)"
+grep -vE '^PUSHER_(HOST|PORT)=' .env > .env.macloud.tmp
+if [ "$MODE" = on ]; then printf 'PUSHER_HOST=%s\nPUSHER_PORT=443\n' "$RT" >> .env.macloud.tmp
+else cat "$orig" >> .env.macloud.tmp 2>/dev/null || true; fi
+cat .env.macloud.tmp > .env; rm -f .env.macloud.tmp
+after="$(grep -E '^PUSHER_(HOST|PORT)=' .env 2>/dev/null)"
+if [ "$before" != "$after" ]; then
+  echo "restarting Coolify to apply its realtime address"
+  docker compose --env-file .env -f docker-compose.yml -f docker-compose.prod.yml up -d --remove-orphans >/dev/null 2>&1 \
+    || echo "couldn't restart Coolify: sudo docker compose -f /data/coolify/source/docker-compose.yml -f /data/coolify/source/docker-compose.prod.yml --env-file /data/coolify/source/.env up -d"
+fi
+REMOTE
+}
+
+cmd_public_admin() {   # ./macloud public-admin [status|on|off] — Coolify + Grafana dashboards via the control VM's domain
+  # New passwords come from MACLOUD_GRAFANA_PASSWORD / MACLOUD_COOLIFY_PASSWORD (environment, never argv).
+  local sub="${1:-status}" out gst cst d gnew="${MACLOUD_GRAFANA_PASSWORD:-}" cnew="${MACLOUD_COOLIFY_PASSWORD:-}"
+  control_is_remote && die "public-admin works on a control VM that this Mac runs"
+  load_node "$CONTROL_NAME"
+  d="$(vm_domain || true)"
+  case "$sub" in
+    status)
+      [[ "$(vm_status)" == "started" ]] || { jq -nc --arg s "$(vm_status)" '{error: ("The VM is " + $s)}'; return 0; }
+      out="$(admin_logins)"
+      DOMAIN_IS_APEX="$(cat "$STATE_DIR/tunnels/$VM_NAME.apex" 2>/dev/null || echo yes)"
+      jq -nc --arg pub "${PUBLIC_ADMIN:-false}" --arg d "$d" --arg api "$(tunnel_api_mode && [[ -s "$(tunnel_id_file "$VM_NAME")" ]] && echo yes || echo no)" \
+        --arg g "$(sed -n 's/^GRAFANA=//p' <<< "$out")" --arg c "$(sed -n 's/^COOLIFY=//p' <<< "$out")" \
+        --arg cu "https://$( [[ -n "$d" ]] && admin_host coolify "$d")" --arg gu "https://$( [[ -n "$d" ]] && admin_host grafana "$d")" \
+        --arg user "$GRAFANA_ADMIN_USER" \
+        '{public: ($pub == "true"), domain: $d, tunnel: ($api == "yes"), grafana: $g, coolify: $c, grafana_user: $user,
+          coolify_url: (if $d == "" then null else $cu end), grafana_url: (if $d == "" then null else $gu end)}' ;;
+    on)
+      [[ -n "$d" ]] || die "$VM_NAME has no domain yet: set one first (./macloud domain $VM_NAME <domain>)"
+      tunnel_api_mode || die "$VM_NAME's tunnel isn't managed by macloud (no Cloudflare API token)."
+      [[ "$(vm_status)" == "started" ]] || die "$VM_NAME isn't running."
+      local nf; nf="$(node_file "$VM_NAME")"
+      if [[ -n "$gnew" ]]; then admin_password_ok "$gnew" || die "Grafana password: 12+ characters with upper and lower case, a digit and a symbol (no spaces, quotes, \$, \\, # or the VM name)."; fi
+      if [[ -n "$cnew" ]]; then admin_password_ok "$cnew" || die "Coolify password: 12+ characters with upper and lower case, a digit and a symbol (no spaces, quotes, \$, \\, # or the VM name)."; fi
+      if [[ -n "$gnew" || -n "$cnew" ]]; then
+        log "Setting new admin passwords"
+        out="$(admin_logins "$gnew" "$cnew")"
+        if [[ -n "$gnew" ]]; then
+          if grep -qx 'SET_GRAFANA=ok' <<< "$out"; then set_node_var "$nf" GRAFANA_ADMIN_PASSWORD "$gnew"; chmod 600 "$nf"; ok "Grafana: new password set (saved in nodes/$VM_NAME.env)"
+          else die "Grafana: $(sed -n 's/^SET_GRAFANA=//p' <<< "$out" | head -1)"; fi
+        fi
+        if [[ -n "$cnew" ]]; then
+          if grep -qx 'SET_COOLIFY=ok' <<< "$out"; then set_node_var "$nf" COOLIFY_ADMIN_PASSWORD "$cnew"; chmod 600 "$nf"; ok "Coolify: new password set for $(sed -n 's/^COOLIFY_EMAIL=//p' <<< "$out")"
+          else die "Coolify: couldn't change the password $(sed -n 's/^COOLIFY_ERR=//p' <<< "$out")"; fi
+        fi
+      else
+        out="$(admin_logins)"
+      fi
+      gst="$(sed -n 's/^GRAFANA=//p' <<< "$out" | tail -1)"; cst="$(sed -n 's/^COOLIFY=//p' <<< "$out" | tail -1)"
+      [[ "$gst" == default ]] && die "Grafana still accepts its default password ($VM_NAME). Set a new one first, then publish."
+      [[ "$cst" == default ]] && die "Coolify still accepts its default password. Set a new one first, then publish."
+      [[ "$gst" == custom && "$cst" == custom ]] || die "Couldn't check the Grafana/Coolify logins (Grafana: ${gst:-?}, Coolify: ${cst:-?}). Is $VM_NAME fully set up?"
+      ok "Grafana and Coolify don't accept their default passwords"
+      PUBLIC_ADMIN=true
+      ensure_tunnel                                   # stops here if Cloudflare refuses
+      set_node_var "$nf" PUBLIC_ADMIN true
+      local rt; rt="$(admin_host coolify-realtime "$d")"
+      coolify_realtime_remote on "$rt" | ssh_vm 'sudo bash -s' || true
+      ok "Coolify:  https://$(admin_host coolify "$d")"
+      ok "Grafana:  https://$(admin_host grafana "$d")"
+      log "New DNS names can take a minute to work." ;;
+    off)
+      local nf; nf="$(node_file "$VM_NAME")"
+      del_node_var "$nf" PUBLIC_ADMIN; PUBLIC_ADMIN=false
+      if tunnel_api_mode; then ensure_tunnel; fi
+      [[ "$(vm_status)" == "started" ]] && { coolify_realtime_remote off "" | ssh_vm 'sudo bash -s' || true; }
+      ok "Coolify and Grafana are only reachable on your network again" ;;
+    *) die "Usage: ./macloud public-admin [status|on|off]" ;;
+  esac
+}
+
+# ---- list ------------------------------------------------------------------------------
+cmd_list() {
+  local n names; names="$(all_node_names)"
+  if [[ -z "$names" ]]; then echo "No nodes yet. Create one: ./macloud new-node cloud-node-01"; return 0; fi
+  printf '  %-20s %-11s %-11s %-16s %-28s %s\n' NODE ROLE STATE IP DOMAIN NOTE
+  for n in $names; do
+    [[ -n "$n" ]] || continue
+    (
+      load_node "$n" >/dev/null 2>&1 || exit 0
+      local st="not created" ip="" note=""
+      [[ -x "$UTMCTL" ]] && vm_exists && st="$(vm_status)"
+      if [[ "$st" != "not created" ]]; then ip="$(registry_get "$n" | cut -d/ -f1)"; [[ -n "$ip" ]] || ip="$(cat "$VM_DIR/ip" 2>/dev/null || true)"; fi
+      [[ -f "$(node_file "$n")" ]] || note="no node file (older macloud)"
+      [[ "$n" == "$CONTROL_NAME" ]] && note="${note:+$note; }Coolify, Grafana"
+      local dom; dom="$(vm_domain || true)"
+      grep -qxF "*.$dom" "$STATE_DIR/tunnels/$n.hosts" 2>/dev/null && dom="$dom (+*.)"
+      printf '  %-20s %-11s %-11s %-16s %-28s %s\n' "$n" "$ROLE" "$st" "${ip:--}" "${dom:--}" "$note"
+    ) || true
+  done
+  if control_is_remote; then echo "  (control VM is remote: $CONTROL_HOST)"; fi
+}
+
+# ---- destroy -------------------------------------------------------------------------
+destroy_loaded_node() {   # deletes the currently loaded node's VM; no prompts
+  local ip; ip="$(registry_get "$VM_NAME" | cut -d/ -f1)"; [[ -n "$ip" ]] || ip="$(cat "$VM_DIR/ip" 2>/dev/null || true)"
+  if [[ "$VM_NAME" != "$CONTROL_NAME" ]]; then
+    monitor_deregister_node "$VM_NAME"
+    [[ -n "$ip" ]] && coolify_deregister_node "$ip" "$VM_NAME"
+  else
+    rm -f "$STATE_DIR/coolify/${CONTROL_NAME}".*
+  fi
+  if vm_exists; then
+    "$UTMCTL" stop "$VM_NAME" --force 2>/dev/null || true
+    "$UTMCTL" delete "$VM_NAME"
+  fi
+  tunnel_teardown "$VM_NAME"
+  rm -rf "$VM_DIR"
+  registry_del "$VM_NAME"
+  launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.macloud.${VM_NAME}.plist" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/com.macloud.${VM_NAME}.plist"
+  if $GUI_MODE && [[ "$VM_NAME" != "$CONTROL_NAME" ]]; then
+    rm -f "$(node_file "$VM_NAME")"     # the app forgets a deleted VM entirely (name + domain are free again)
+    ok "Deleted $VM_NAME"
+  elif [[ -f "$(node_file "$VM_NAME")" ]]; then
+    ok "Deleted $VM_NAME (nodes/$VM_NAME.env is kept: ./macloud new-node $VM_NAME re-creates it; delete the file to forget it)"
+  else
+    ok "Deleted $VM_NAME"
+  fi
+}
+
+cmd_destroy() {
+  require_utm
+  local all=false include_control=false name="" a
+  for a in "$@"; do
+    case "$a" in
+      --all|-all) all=true ;;
+      --include-control) include_control=true ;;
+      --confirm=*) CONFIRM_TEXT="${a#*=}" ;;
+      -*) die "Unknown option $a" ;;
+      *) name="$a" ;;
+    esac
+  done
+  if $all; then
+    local targets="" n
+    for n in $(all_node_names); do
+      [[ -n "$n" ]] || continue
+      [[ "$n" == "$CONTROL_NAME" ]] && ! $include_control && continue
+      ( load_node "$n" >/dev/null 2>&1; vm_exists ) && targets="$targets $n"
+    done
+    [[ -n "$targets" ]] || { echo "Nothing to delete$($include_control || echo " (the control VM is kept; add --include-control)")."; return 0; }
+    warn "This permanently deletes these VMs and ALL data on them:$targets"
+    $include_control && warn "Including $CONTROL_NAME: Coolify, its database of apps, and all metrics."
+    local ans="${CONFIRM_TEXT:-}"; [[ -n "$ans" ]] || read -r -p "Type 'destroy all' to confirm: " ans
+    [[ "$ans" == "destroy all" ]] || die "Not confirmed — nothing deleted."
+    # workers first, control last (so workers can still be removed from Coolify/monitoring)
+    for n in $targets; do [[ "$n" == "$CONTROL_NAME" ]] || ( load_node "$n"; destroy_loaded_node ); done
+    for n in $targets; do [[ "$n" == "$CONTROL_NAME" ]] && ( load_node "$n"; destroy_loaded_node ); done
+    return 0
+  fi
+  [[ -n "$name" ]] || die "Usage: ./macloud destroy <name>  |  ./macloud destroy --all [--include-control]"
+  load_node "$name"
+  vm_exists || [[ -d "$VM_DIR" ]] || die "No VM named '$name'. See ./macloud list"
+  warn "This permanently deletes the VM '$name' and ALL data on its disk (databases included)."
+  [[ "$name" == "$CONTROL_NAME" ]] && warn "$name runs Coolify (all app definitions) and Grafana/Prometheus (all metrics)."
+  local ans="${CONFIRM_TEXT:-}"; [[ -n "$ans" ]] || read -r -p "Type the VM name to confirm: " ans
+  [[ "$ans" == "$name" ]] || die "Name didn't match — nothing deleted."
+  destroy_loaded_node
+}
+
+# ---- coolify sync: put every node into Coolify (after ./macloud coolify login) -----------
+cmd_coolify_sync() {
+  local n ip
+  for n in $(all_node_names); do
+    [[ -n "$n" && "$n" != "$CONTROL_NAME" ]] || continue
+    ( load_node "$n" >/dev/null 2>&1; vm_exists ) || continue
+    ip="$(node_ip "$n")"
+    [[ -n "$ip" ]] || { warn "$n: no IP found — is it running?"; continue; }
+    ( load_node "$n"; coolify_register_node "$n" "$ip" )
+  done
+}
+
+# ==== Cloudflare Tunnel: one tunnel + one domain per VM ===================================
+# Each VM's nodes/<vm>.env has TUNNEL_DOMAIN (its own domain) and a CLOUDFLARE_API_TOKEN
+# (its own, or inherited from config.env / the control VM). The VM gets a remotely-managed
+# tunnel "macloud-<vm>": <domain> and *.<domain> → the VM's Coolify proxy on :80.
+# More hostnames per VM: ./macloud expose <vm> <hostname> [service].
+# Without an API token, a node can still use a token made in the dashboard: put
+# CLOUDFLARE_TUNNEL_TOKEN="eyJ…" in its nodes/<vm>.env.
+CF_API_BASE="${CF_API_BASE:-https://api.cloudflare.com/client/v4}"
+
+cf_api() {   # cf_api <METHOD> <path> [json] → response JSON on success
+  local m="$1" p="$2" b="${3:-}" out
+  local -a a=(-sS -X "$m" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" --max-time 30)
+  [[ -n "$b" ]] && a+=(--data "$b")
+  out="$(curl "${a[@]}" "$CF_API_BASE$p")" || { warn "Cloudflare API unreachable ($m $p)"; return 1; }
+  if [[ "$(jq -r '.success' <<< "$out" 2>/dev/null)" != "true" ]]; then
+    warn "Cloudflare API $m ${p%%\?*}: $(jq -r '[.errors[]?.message] | join("; ")' <<< "$out" 2>/dev/null || printf '%s' "${out:0:200}")"
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+# A VM's domain: TUNNEL_DOMAIN in its nodes/<vm>.env. A zone apex (app1.com) gets app1.com and
+# *.app1.com; a name inside a zone (vm1.example.com) gets just that name.
+vm_domain() { [[ -z "$TUNNEL_DOMAIN" ]] || echo "$TUNNEL_DOMAIN"; }
+tunnel_api_mode() { [[ "$TUNNEL_MODE" != "off" && -n "$CLOUDFLARE_API_TOKEN" && -n "$(vm_domain)" ]]; }
+cf_can_write() {   # cf_can_write <path> — does the token have Edit rights there? Creates nothing:
+  # an empty body is refused as incomplete with Edit rights, as "Authentication error" without.
+  local out
+  out="$(curl -sS -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
+    --max-time 30 --data '{}' "$CF_API_BASE$1" 2>/dev/null)" || return 1
+  ! jq -e '[.errors[]? | select(.code == 10000 or .code == 9109 or ((.message // "") | test("authentication error|unauthorized|not authorized|permission"; "i")))] | length > 0' \
+    <<< "$out" >/dev/null 2>&1
+}
+qname() { printf '%s' "$1" | sed 's/\*/%2A/g'; }   # for ?name= (wildcards)
+
+domain_owner() {   # domain_owner <domain> <except-vm> → the other node whose domain is <domain>
+  local f
+  for f in "$CONF_DIR"/nodes/*.env; do
+    [[ -f "$f" && "$(basename "$f" .env)" != "$2" ]] || continue
+    if grep -Eq "^[[:space:]]*(TUNNEL_DOMAIN|VM_DOMAIN)=[\"']?$(printf '%s' "$1" | sed 's/\./\\./g')[\"']?([[:space:]]|#|$)" "$f"; then basename "$f" .env; return 0; fi
+  done
+  return 0
+}
+tunnel_id_file() { echo "$STATE_DIR/tunnels/$1.id"; }
+tunnel_name() { case "$1" in macloud-*) echo "$1" ;; *) echo "macloud-$1" ;; esac; }
+tunnel_target() { echo "$1.cfargotunnel.com"; }
+DOMAIN_IS_APEX=""
+admin_host() {   # admin_host <name> <domain> → <name>.<domain> (or <name>-<label>.<parent> for a subdomain)
+  if [[ "$DOMAIN_IS_APEX" == "no" ]]; then echo "$1-${2%%.*}.${2#*.}"; else echo "$1.$2"; fi
+}
+
+tunnel_default_hosts() {   # the loaded VM's own hostnames: "<host> <service>" per line
+  local d; d="$(vm_domain)"
+  [[ -n "$d" ]] || return 0
+  echo "$d http://localhost:80"
+  if [[ "$ROLE" == "controller" && "${PUBLIC_ADMIN:-false}" == "true" ]]; then
+    # Coolify's documented tunnel routes (terminal path before the dashboard), and Grafana.
+    # 127.0.0.1, not localhost: Coolify's realtime server listens on IPv4 only.
+    local c r g; c="$(admin_host coolify "$d")"; r="$(admin_host coolify-realtime "$d")"; g="$(admin_host grafana "$d")"
+    echo "$c http://127.0.0.1:6002 /terminal/ws"
+    echo "$r http://127.0.0.1:6001"
+    echo "$c http://127.0.0.1:8000"
+    echo "$g http://127.0.0.1:${GRAFANA_PORT:-3300}"
+  fi
+  if [[ "$DOMAIN_IS_APEX" == "yes" ]]; then
+    echo "*.$d http://localhost:80"
+    [[ "$TUNNEL_SSH" == "true" ]] && echo "ssh.$d ssh://localhost:22"
+  else
+    [[ "$TUNNEL_SSH" == "true" ]] && echo "ssh-${d%%.*}.${d#*.} ssh://localhost:22"
+  fi
+  return 0
+}
+
+cf_account() {   # the Cloudflare account ID: set, or the token's only account, or the account owning the VM's domain
+  if [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]]; then echo "$CLOUDFLARE_ACCOUNT_ID"; return 0; fi
+  local out n=0 h id
+  # a failure here means Cloudflare rejected the token (cf_api already said why)
+  out="$(cf_api GET /accounts)" || return 1
+  n="$(jq '.result | length' <<< "$out")"
+  if [[ "$n" == 1 ]]; then
+    CLOUDFLARE_ACCOUNT_ID="$(jq -r '.result[0].id' <<< "$out")"; echo "$CLOUDFLARE_ACCOUNT_ID"; return 0
+  fi
+  # A token with only Tunnel + DNS permissions lists no accounts, but its zones name their account.
+  h="${CF_DOMAIN_HINT:-$(vm_domain || true)}"; h="${h#\*.}"
+  while [[ "$h" == *.* ]]; do
+    if out="$(cf_api GET "/zones?name=$h" 2>/dev/null)"; then
+      id="$(jq -r '.result[0].account.id // empty' <<< "$out")"
+      if [[ -n "$id" ]]; then CLOUDFLARE_ACCOUNT_ID="$id"; echo "$id"; return 0; fi
+    fi
+    h="${h#*.}"
+  done
+  if [[ "$n" -gt 1 ]]; then
+    warn "Your API token sees $n Cloudflare accounts: enter the Account ID (Cloudflare dashboard → your domain → Overview → Account ID)"
+  else
+    warn "Couldn't find your Cloudflare Account ID with this token: enter it (Cloudflare dashboard → your domain → Overview → Account ID)"
+  fi
+  return 1
+}
+
+cf_zone_for() {   # zone id for a hostname (walks up: a.b.example.com → b.example.com → example.com)
+  local z; z="$(cf_zone_lookup "$1")" || return 1
+  echo "${z%% *}"
+}
+cf_zone_lookup() {   # "<zone-id> <zone-name>" for a hostname
+  local h="${1#\*.}" out id
+  while [[ "$h" == *.* ]]; do
+    out="$(cf_api GET "/zones?name=$h")" || return 1
+    id="$(jq -r '.result[0].id // empty' <<< "$out")"
+    [[ -n "$id" ]] && { echo "$id $h"; return 0; }
+    h="${h#*.}"
+  done
+  warn "No Cloudflare zone found for $1 (add the domain to your Cloudflare account first)"
+  return 1
+}
+
+tunnel_lookup() {   # tunnel_lookup <vm> → existing tunnel id or nothing
+  local f id out acct
+  f="$(tunnel_id_file "$1")"; acct="$(cf_account)" || return 1
+  if [[ -s "$f" ]]; then
+    id="$(cat "$f")"
+    out="$(cf_api GET "/accounts/$acct/cfd_tunnel/$id" 2>/dev/null)" && \
+      [[ "$(jq -r '.result.deleted_at // empty' <<< "$out")" == "" ]] && { echo "$id"; return 0; }
+  fi
+  out="$(cf_api GET "/accounts/$acct/cfd_tunnel?name=$(tunnel_name "$1")&is_deleted=false")" || return 1
+  jq -r '.result[0].id // empty' <<< "$out"
+}
+
+tunnel_config_get() {   # current ingress list (JSON array), [] if none
+  local acct out; acct="$(cf_account)" || return 1
+  out="$(cf_api GET "/accounts/$acct/cfd_tunnel/$1/configurations")" || return 1
+  jq -c '.result.config.ingress // []' <<< "$out"
+}
+
+tunnel_config_put() {   # tunnel_config_put <id> <ingress-json-array>  (specific → wildcards → catch-all)
+  local acct body; acct="$(cf_account)" || return 1
+  body="$(jq -c '[.[] | select(.hostname != null and .hostname != "")] as $r
+    | {config: {ingress: ([$r[] | select((.hostname | startswith("*.") | not) and ((.path // "") != ""))]
+                        + [$r[] | select((.hostname | startswith("*.") | not) and ((.path // "") == ""))]
+                        + [$r[] | select(.hostname | startswith("*."))] + [{service: "http_status:404"}])}}' <<< "$2")"
+  cf_api PUT "/accounts/$acct/cfd_tunnel/$1/configurations" "$body" >/dev/null
+}
+
+dns_upsert() {   # dns_upsert <hostname> <tunnel-id> [force]
+  local h="$1" target zone out cur ids rid; target="$(tunnel_target "$2")"
+  zone="$(cf_zone_for "$h")" || return 1
+  out="$(cf_api GET "/zones/$zone/dns_records?name=$(qname "$h")")" || return 1
+  # only address-type records conflict (MX/TXT at the apex are fine next to the tunnel's CNAME)
+  out="$(jq -c '[.result[] | select(.type == "A" or .type == "AAAA" or .type == "CNAME")]' <<< "$out")"
+  cur="$(jq -r 'map(.content) | join(", ")' <<< "$out")"
+  local rec; rec="$(jq -nc --arg n "$h" --arg c "$target" '{type: "CNAME", name: $n, content: $c, proxied: true, comment: "macloud"}')"
+  if [[ "$(jq length <<< "$out")" == 0 ]]; then
+    cf_api POST "/zones/$zone/dns_records" "$rec" >/dev/null
+  elif [[ "$cur" == "$target" ]]; then
+    return 0
+  elif [[ "${3:-}" == "force" ]]; then
+    ids="$(jq -r '.[].id' <<< "$out")"
+    for rid in $ids; do cf_api DELETE "/zones/$zone/dns_records/$rid" >/dev/null || return 1; done
+    cf_api POST "/zones/$zone/dns_records" "$rec" >/dev/null
+  else
+    warn "$h already points to $cur in Cloudflare DNS — not changed. Re-run with --force to move it to this VM."
+    return 1
+  fi
+}
+
+dns_delete_if_ours() {   # only deletes the record if it still points at this tunnel
+  local h="$1" target zone out rid; target="$(tunnel_target "$2")"
+  zone="$(cf_zone_for "$h" 2>/dev/null)" || return 0
+  out="$(cf_api GET "/zones/$zone/dns_records?name=$(qname "$h")" 2>/dev/null)" || return 0
+  rid="$(jq -r --arg t "$target" '.result[] | select(.content == $t) | .id' <<< "$out" | head -1)"
+  [[ -n "$rid" ]] && cf_api DELETE "/zones/$zone/dns_records/$rid" >/dev/null && echo "    removed DNS $h"
+  return 0
+}
+
+# Called before a VM's seed is rendered (create) and on reprovision: sets INSTALL_CLOUDFLARED
+# and CLOUDFLARE_TUNNEL_TOKEN for the loaded node.
+ensure_tunnel() {
+  if [[ "$TUNNEL_MODE" == "off" ]]; then INSTALL_CLOUDFLARED=false; return 0; fi
+  if ! tunnel_api_mode; then
+    if [[ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]]; then INSTALL_CLOUDFLARED=true
+    else
+      INSTALL_CLOUDFLARED=false
+      if [[ "$TUNNEL_MODE" == "auto" ]]; then
+        if [[ -z "$TUNNEL_DOMAIN" ]]; then warn "$VM_NAME has no domain, so no Cloudflare Tunnel: ./macloud domain $VM_NAME <domain>"
+        else warn "$VM_NAME: no Cloudflare API token (CLOUDFLARE_API_TOKEN in nodes/$VM_NAME.env or config.env), so no tunnel."; fi
+      fi
+    fi
+    return 0
+  fi
+  local acct id out ing h svc changed=false d owner zone blocked=""
+  d="$(vm_domain)"
+  owner="$(domain_owner "$d" "$VM_NAME")"
+  [[ -z "$owner" ]] || die "$d is already the domain of $owner. Each VM needs its own domain."
+  CLOUDFLARE_ACCOUNT_ID="$(cf_account)" || die "Cloudflare: no Account ID — set CLOUDFLARE_ACCOUNT_ID in nodes/$VM_NAME.env (dashboard → your domain → Overview → Account ID)."
+  zone="$(cf_zone_lookup "$d")" || die "Cloudflare: $d isn't on your Cloudflare account (add the domain there first)."
+  if [[ "${zone#* }" == "$d" ]]; then DOMAIN_IS_APEX=yes; else DOMAIN_IS_APEX=no; fi
+  mkdir -p "$STATE_DIR/tunnels"; echo "$DOMAIN_IS_APEX" > "$STATE_DIR/tunnels/$VM_NAME.apex"
+  acct="$CLOUDFLARE_ACCOUNT_ID" || die "Cloudflare: can't determine the account (check CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID)."
+  id="$(tunnel_lookup "$VM_NAME")" || die "Cloudflare: can't list tunnels (token needs Account › Cloudflare One Connector: cloudflared › Edit, or the older Cloudflare Tunnel › Edit)."
+  if [[ -z "$id" ]]; then
+    out="$(cf_api POST "/accounts/$acct/cfd_tunnel" "$(jq -nc --arg n "$(tunnel_name "$VM_NAME")" '{name: $n, config_src: "cloudflare"}')")" \
+      || die "Cloudflare: couldn't create tunnel $(tunnel_name "$VM_NAME"). The token needs Account › Cloudflare One Connector: cloudflared › Edit, or the older Cloudflare Tunnel › Edit. Read isn't enough."
+    id="$(jq -r '.result.id' <<< "$out")"
+    ok "Created Cloudflare Tunnel $(tunnel_name "$VM_NAME")"
+  fi
+  mkdir -p "$STATE_DIR/tunnels"; echo "$id" > "$(tunnel_id_file "$VM_NAME")"
+  out="$(cf_api GET "/accounts/$acct/cfd_tunnel/$id/token")" || die "Cloudflare: couldn't read the tunnel token."
+  CLOUDFLARE_TUNNEL_TOKEN="$(jq -r '.result' <<< "$out")"
+  INSTALL_CLOUDFLARED=true
+  # default public hostname(s) for this VM; keep any added with ./macloud expose,
+  # drop the old defaults if the VM's domain changed
+  ing="$(tunnel_config_get "$id")" || ing="[]"
+  local hosts_file="$STATE_DIR/tunnels/$VM_NAME.hosts" newhosts old
+  newhosts="$(tunnel_default_hosts | awk '!seen[$1]++ {print $1}')"
+  if [[ -s "$hosts_file" ]]; then
+    for old in $(cat "$hosts_file"); do
+      if ! grep -qxF "$old" <<< "$newhosts"; then
+        ing="$(jq -c --arg h "$old" '[.[] | select(.hostname != $h)]' <<< "$ing")"; changed=true
+        dns_delete_if_ours "$old" "$id"
+      fi
+    done
+  fi
+  printf '%s\n' "$newhosts" > "$hosts_file"
+  local dns_done=" "
+  while read -r h svc path; do
+    [[ -n "$h" ]] || continue
+    if [[ "$(jq -r --arg h "$h" --arg p "${path:-}" '[.[] | select(.hostname == $h and ((.path // "") == $p))] | length' <<< "$ing")" == 0 ]]; then
+      ing="$(jq -c --arg h "$h" --arg s "$svc" --arg p "${path:-}" '. + [{hostname: $h, service: $s} + (if $p == "" then {} else {path: $p} end)]' <<< "$ing")"; changed=true
+    fi
+    [[ "$dns_done" == *" $h "* ]] && continue
+    dns_done="$dns_done$h "
+    if ! dns_upsert "$h" "$id" "${TUNNEL_FORCE:-}"; then
+      blocked="$blocked $h"
+      warn "→ to point $h at $VM_NAME anyway: ./macloud domain $VM_NAME $(vm_domain) --force"
+    fi
+  done <<< "$(tunnel_default_hosts)"
+  if $changed || [[ "$(jq -r 'map(select(.hostname == null)) | length' <<< "$ing")" == 0 ]]; then
+    tunnel_config_put "$id" "$ing" || warn "Couldn't set the tunnel's public hostnames."
+  fi
+  local routed=""
+  for h in $(tunnel_default_hosts | awk '!seen[$1]++ {print $1}'); do
+    [[ " $blocked " == *" $h "* ]] || routed="$routed https://$h"
+  done
+  [[ -n "$routed" ]] && ok "Public:$routed → $VM_NAME (tunnel $(tunnel_name "$VM_NAME"))"
+  [[ -n "$blocked" ]] && warn "Not routed yet (existing DNS records):$blocked"
+  return 0
+}
+
+tunnel_teardown() {   # tunnel_teardown <vm> — DNS records, connections, the tunnel itself
+  tunnel_api_mode || return 0
+  local vm="$1" id acct h
+  acct="$(cf_account 2>/dev/null)" || return 0
+  id="$(tunnel_lookup "$vm" 2>/dev/null)"
+  [[ -n "$id" ]] || { rm -f "$(tunnel_id_file "$vm")"; return 0; }
+  for h in $(tunnel_config_get "$id" 2>/dev/null | jq -r '.[].hostname // empty'); do dns_delete_if_ours "$h" "$id"; done
+  cf_api DELETE "/accounts/$acct/cfd_tunnel/$id/connections" >/dev/null 2>&1 || true
+  if cf_api DELETE "/accounts/$acct/cfd_tunnel/$id" >/dev/null; then ok "Deleted Cloudflare Tunnel $(tunnel_name "$vm")"
+  else warn "Couldn't delete tunnel $(tunnel_name "$vm") — remove it in Cloudflare Zero Trust → Networks → Tunnels"; fi
+  rm -f "$(tunnel_id_file "$vm")" "$STATE_DIR/tunnels/$vm.hosts"
+}
+
+ensure_tunnel_soft() {   # like ensure_tunnel, but a Cloudflare problem leaves the VM without public access
+  local tmp; tmp="$(mktemp "${TMPDIR:-/tmp}/macloud-tunnel.XXXXXX")"   # mode 600: holds the tunnel token briefly
+  if ( ensure_tunnel && printf '%s\n%s\n' "$INSTALL_CLOUDFLARED" "$CLOUDFLARE_TUNNEL_TOKEN" > "$tmp" ); then
+    INSTALL_CLOUDFLARED="$(sed -n 1p "$tmp")"; CLOUDFLARE_TUNNEL_TOKEN="$(sed -n 2p "$tmp")"
+  else
+    INSTALL_CLOUDFLARED=false; CLOUDFLARE_TUNNEL_TOKEN=""
+    if $GUI_MODE; then warn "$VM_NAME continues without public access. Fix the Cloudflare token, then use \"Set domain\" in its menu."
+    else warn "$VM_NAME continues without public access. Fix the Cloudflare token, then: ./macloud domain $VM_NAME ${TUNNEL_DOMAIN:-<domain>}"; fi
+  fi
+  rm -f "$tmp"
+}
+
+valid_hostname() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; }
+
+cmd_expose() {   # ./macloud expose <vm> <hostname> [service] [--force]
+  local host="" svc="http://localhost:80" force="" a id ing
+  for a in "$@"; do
+    case "$a" in --force) force=force ;; http://*|https://*|ssh://*|tcp://*) svc="$a" ;; *) host="$a" ;; esac
+  done
+  valid_hostname "$host" || die "Usage: ./macloud expose <vm> <hostname> [service, default http://localhost:80] [--force]"
+  tunnel_api_mode || die "expose needs CLOUDFLARE_API_TOKEN and TUNNEL_DOMAIN in config.env (or add the hostname in the Cloudflare dashboard)."
+  id="$(tunnel_lookup "$VM_NAME")"; [[ -n "$id" ]] || die "$VM_NAME has no tunnel yet. Run: ./macloud reprovision $VM_NAME"
+  ing="$(tunnel_config_get "$id")" || die "Couldn't read the tunnel configuration."
+  local d; d="$(vm_domain)"
+  if [[ "$svc" == "http://localhost:80" && "$host" == *".$d" && \
+        "$(jq -r --arg w "*.$d" '[.[] | select(.hostname == $w)] | length' <<< "$ing")" != 0 ]]; then
+    ok "$host is already routed to $VM_NAME by *.$d — just use it as the app's domain in Coolify."
+    return 0
+  fi
+  ing="$(jq -c --arg h "$host" --arg s "$svc" '[.[] | select(.hostname != $h)] + [{hostname: $h, service: $s}]' <<< "$ing")"
+  dns_upsert "$host" "$id" "$force" || die "DNS for $host not changed."
+  tunnel_config_put "$id" "$ing" || die "Couldn't update the tunnel."
+  ok "https://$host → $VM_NAME ($svc)"
+  [[ "$svc" == "http://localhost:80" ]] && echo "  In Coolify, give the app on $VM_NAME the domain https://$host (and turn off its HTTP→HTTPS redirect)."
+  [[ "$svc" == ssh://* ]] && warn "SSH over the tunnel is reachable by anyone who finds it: protect $host with Cloudflare Access."
+  return 0
+}
+
+cmd_unexpose() {   # ./macloud unexpose <vm> <hostname>
+  local host="${1:-}" id ing
+  valid_hostname "$host" || die "Usage: ./macloud unexpose <vm> <hostname>"
+  tunnel_api_mode || die "unexpose needs CLOUDFLARE_API_TOKEN and TUNNEL_DOMAIN in config.env."
+  id="$(tunnel_lookup "$VM_NAME")"; [[ -n "$id" ]] || die "$VM_NAME has no tunnel."
+  ing="$(tunnel_config_get "$id")" || die "Couldn't read the tunnel configuration."
+  [[ "$(jq -r --arg h "$host" '[.[] | select(.hostname == $h)] | length' <<< "$ing")" != 0 ]] || die "$host isn't routed to $VM_NAME."
+  tunnel_config_put "$id" "$(jq -c --arg h "$host" '[.[] | select(.hostname != $h)]' <<< "$ing")" || die "Couldn't update the tunnel."
+  dns_delete_if_ours "$host" "$id"
+  ok "$host no longer routes to $VM_NAME"
+}
+
+cmd_tunnel() {   # ./macloud tunnel <vm> — status + hostnames
+  if ! tunnel_api_mode; then
+    if [[ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]]; then echo "$VM_NAME uses a tunnel token from its node file; manage its hostnames in the Cloudflare dashboard."
+    else echo "$VM_NAME has no Cloudflare Tunnel: give it a domain with ./macloud domain $VM_NAME <domain>"; fi
+    return 0
+  fi
+  local id acct conns
+  id="$(tunnel_lookup "$VM_NAME")"; [[ -n "$id" ]] || { echo "$VM_NAME has no tunnel yet (./macloud reprovision $VM_NAME)."; return 0; }
+  acct="$(cf_account)"
+  conns="$(cf_api GET "/accounts/$acct/cfd_tunnel/$id/connections" | jq '[.result[]?.conns[]?] | length' 2>/dev/null || echo "?")"
+  echo "Tunnel $(tunnel_name "$VM_NAME")  id $id  edge connections: $conns $([[ "$conns" == 0 ]] && echo '(connector not running?)')"
+  tunnel_config_get "$id" | jq -r '.[] | select(.hostname != null) | "  https://\(.hostname)\(.path // "")  →  \(.service)"'
+}
+
+# ==== for the macloud app (and scripts) ====================================================
+cmd_setup() {   # first run, and safe to re-run: control VM + its domain/tunnel + Coolify API + Mac agent
+  require_macos
+  local miss; miss="$(host_missing)"
+  if [[ -n "$miss" ]]; then
+    log "This Mac needs: $(echo $miss)"
+    ASSUME_YES=true cmd_host_setup
+  fi
+  ensure_ssh_key
+  [[ -f "$CONFIG_FILE" ]] || die "No config.env in $CONF_DIR (./macloud set-config creates it)"
+  ensure_control
+  if ! control_is_remote; then
+    (
+      load_node "$CONTROL_NAME"
+      # control VM made before it had a domain → give it its tunnel now
+      if tunnel_api_mode && [[ ! -s "$(tunnel_id_file "$VM_NAME")" ]]; then cmd_domain "$TUNNEL_DOMAIN"; fi
+    ) || warn "The control VM's domain isn't fully set up yet: re-run setup, or ./macloud domain $CONTROL_NAME <domain>"
+  fi
+  if [[ ! -s "$STATE_DIR/coolify/${CONTROL_NAME}.token" ]]; then
+    ( load_node "$CONTROL_NAME"; coolify_auto_login ) || true
+  fi
+  if ! control_is_remote && [[ -s "$STATE_DIR/coolify/${CONTROL_NAME}.token" ]]; then
+    ( load_node "$CONTROL_NAME"; ip="$(resolve_ip || true)"; [[ -z "$ip" ]] || coolify_set_wildcard "$ip" ) || true
+    # Coolify's own server ("localhost") starts unvalidated and without its proxy: fix both
+    (
+      load_node "$CONTROL_NAME"
+      uuid="$(coolify_server_uuid_for "" || true)"
+      if [[ -z "$uuid" ]]; then
+        warn "Couldn't find Coolify's localhost server: Coolify → Servers → localhost → Validate Connection"
+      else
+        if ! proxy_running; then
+          ( coolify_api POST "/servers/$uuid/validate" '{}' >/dev/null ) 2>/dev/null && log "Coolify is validating its localhost server"
+        fi
+        coolify_ensure_proxy "$uuid" || true
+      fi
+    ) || true
+  fi
+  if [[ ! -f "$HOME/Library/LaunchAgents/com.macloud.node-exporter.plist" ]]; then
+    log "Enabling the Mac's metrics agent"
+    ( monitor_host_agent enable ) || warn "Mac agent not enabled — later: ./macloud monitor host-agent enable"
+  fi
+  ev '{t:"setup-done"}'
+  ok "macloud is ready. Create a VM: ./macloud new-node <name> --domain <domain>"
+}
+
+json_node() {   # one node (loaded) as JSON
+  local st="not created" ip="" dom wild=false tun=none disk=0 cpu="" rss="" prom="$STATE_DIR/textfile/utm.prom"
+  [[ -x "$UTMCTL" ]] && vm_exists && st="$(vm_status)"
+  if [[ "$st" != "not created" ]]; then ip="$(registry_get "$VM_NAME" | cut -d/ -f1)"; [[ -n "$ip" ]] || ip="$(cat "$VM_DIR/ip" 2>/dev/null || true)"; fi
+  dom="$(vm_domain || true)"
+  grep -qxF "*.$dom" "$STATE_DIR/tunnels/$VM_NAME.hosts" 2>/dev/null && wild=true
+  if [[ -s "$(tunnel_id_file "$VM_NAME")" ]]; then tun=api; elif [[ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]]; then tun=token; fi
+  if [[ -s "$prom" ]]; then
+    disk="$(awk -v v="utm_vm_disk_bytes{vm=\"$VM_NAME\"}" '$1 == v {print $2}' "$prom")"
+    cpu="$(awk -v v="vm=\"$VM_NAME\"" '/^utm_vm_process_cpu_percent/ && index($0, v) {s += $2} END {if (NR) print s + 0}' "$prom")"
+    rss="$(awk -v v="vm=\"$VM_NAME\"" '/^utm_vm_process_rss_bytes/ && index($0, v) {s += $2} END {if (NR) print s + 0}' "$prom")"
+  fi
+  jq -nc --arg name "$VM_NAME" --arg role "$ROLE" --arg state "$st" --arg ip "$ip" --arg domain "$dom" \
+    --argjson wildcard "$wild" --arg tunnel "$tun" --argjson cpus "${VM_CPUS:-0}" --argjson mem "${VM_MEMORY_MB:-0}" \
+    --argjson disk_gb "${VM_DISK_GB:-0}" --argjson disk_used "${disk:-0}" --arg cpu "${cpu:-}" --arg rss "${rss:-}" \
+    --argjson public_admin "$([[ "$ROLE" == controller && "${PUBLIC_ADMIN:-false}" == true && -n "$dom" ]] && echo true || echo false)" \
+    --arg admin_coolify "$([[ -n "$dom" ]] && DOMAIN_IS_APEX="$(cat "$STATE_DIR/tunnels/$VM_NAME.apex" 2>/dev/null || echo yes)" admin_host coolify "$dom")" \
+    --arg admin_grafana "$([[ -n "$dom" ]] && DOMAIN_IS_APEX="$(cat "$STATE_DIR/tunnels/$VM_NAME.apex" 2>/dev/null || echo yes)" admin_host grafana "$dom")" \
+    --argjson node_file "$([[ -f "$(node_file "$VM_NAME")" ]] && echo true || echo false)" \
+    --argjson autostart "$([[ -f "$HOME/Library/LaunchAgents/com.macloud.$VM_NAME.plist" ]] && echo true || echo false)" \
+    --argjson cf_token "$([[ -n "$CLOUDFLARE_API_TOKEN" ]] && echo true || echo false)" --arg cf_account "$CLOUDFLARE_ACCOUNT_ID" \
+    --arg prov "$([[ "$st" == "not created" ]] && echo unknown || provision_state)" \
+    --arg coolify "$([[ "$ROLE" == controller && -n "$ip" ]] && echo "http://$ip:8000")" \
+    --arg grafana "$([[ "$ROLE" == controller && -n "$ip" ]] && echo "http://$ip:$GRAFANA_PORT")" \
+    '{name:$name, role:$role, state:$state, ip:$ip, domain:$domain, wildcard:$wildcard, tunnel:$tunnel,
+      cpus:$cpus, memory_mb:$mem, disk_gb:$disk_gb, disk_used_bytes:$disk_used,
+      cpu_percent:($cpu | tonumber? // null), rss_bytes:($rss | tonumber? // null),
+      node_file:$node_file, public_admin:$public_admin,
+      admin_urls: (if $public_admin then {coolify: ("https://" + $admin_coolify), grafana: ("https://" + $admin_grafana)} else null end), autostart:$autostart, cloudflare_token:$cf_token, cloudflare_account:$cf_account,
+      provisioned:($prov | if . == "ok" then "ok" elif startswith("failed") then "failed" else "unknown" end), provision_detail:$prov,
+      coolify_url:$coolify, grafana_url:$grafana}'
+}
+
+cmd_overview() {   # everything the app's dashboard shows, as one JSON document
+  local nodes="[]" n line names
+  names="$(all_node_names)"
+  if [[ -n "$names" ]]; then
+    nodes="$(for n in $names; do ( load_node "$n" >/dev/null 2>&1 && json_node </dev/null ) || true; done | jq -sc .)"
+  fi
+  local miss; miss="$(host_missing | jq -Rsc 'split("\n") | map(select(length > 0))')"
+  jq -nc --arg v "$MACLOUD_VERSION" --arg conf "$CONF_DIR" --arg state "$STATE_DIR" --arg ctl "$CONTROL_NAME" \
+    --argjson configured "$([[ -f "$CONFIG_FILE" ]] && echo true || echo false)" \
+    --argjson token "$([[ -s "$STATE_DIR/coolify/${CONTROL_NAME}.token" ]] && echo true || echo false)" \
+    --argjson agent "$([[ -f "$HOME/Library/LaunchAgents/com.macloud.node-exporter.plist" ]] && echo true || echo false)" \
+    --argjson brew "$(command -v brew >/dev/null && echo true || echo false)" \
+    --argjson missing "$miss" --arg email "$COOLIFY_ADMIN_EMAIL" --argjson nodes "$nodes" \
+    --argjson defaults "$(jq -nc --argjson c "$VM_CPUS" --argjson m "$VM_MEMORY_MB" --argjson d "$VM_DISK_GB" '{cpus:$c, memory_mb:$m, disk_gb:$d}')" \
+    '{version:$v, config_dir:$conf, state_dir:$state, control_name:$ctl, configured:$configured,
+      coolify_connected:$token, coolify_admin_email:$email, mac_agent:$agent,
+      host:{brew:$brew, missing:$missing}, defaults:$defaults, nodes:$nodes}'
+}
+
+cmd_set_config() {   # set-config [--node <vm>] [--unset] KEY  — value on stdin (keeps tokens out of argv)
+  local node="" key="" unset=false v f
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --node) node="${2:-}"; shift 2 ;;
+      --unset) unset=true; shift ;;
+      *) key="$1"; shift ;;
+    esac
+  done
+  [[ "$key" =~ ^[A-Z][A-Z0-9_]*$ ]] || die "Usage: echo VALUE | ./macloud set-config [--node <vm>] KEY"
+  if [[ -n "$node" ]]; then
+    valid_node_name "$node" || die "Bad node name '$node'"
+    [[ "$node" == "$CONTROL_NAME" ]] && write_control_file
+    f="$(node_file "$node")"
+    [[ -f "$f" ]] || printf '# %s\nVM_NAME="%s"\nROLE="worker"\n' "$node" "$node" > "$f"
+  else
+    f="$CONFIG_FILE"
+    if [[ ! -f "$f" ]]; then
+      mkdir -p "$CONF_DIR"
+      if [[ -f "$SCRIPT_DIR/config.env.example" ]]; then cp "$SCRIPT_DIR/config.env.example" "$f"; else : > "$f"; fi
+    fi
+  fi
+  if $unset; then del_node_var "$f" "$key"
+  else IFS= read -r v || true; set_node_var "$f" "$key" "$v"; fi
+  chmod 600 "$f"
+}
+
+cmd_cf_check() {   # cf-check <domain> [--node <vm>] — can this token run <domain>? (JSON; token: MACLOUD_CF_TOKEN)
+  local d="" node="" a
+  while [[ $# -gt 0 ]]; do case "$1" in --node) node="${2:-}"; shift 2 ;; *) d="$1"; shift ;; esac; done
+  # token: MACLOUD_CF_TOKEN, else that VM's (default: the control VM's, which falls back to config.env)
+  load_node "${node:-$CONTROL_NAME}" >/dev/null 2>&1 || true
+  if [[ -n "${MACLOUD_CF_TOKEN:-}" ]]; then CLOUDFLARE_API_TOKEN="$MACLOUD_CF_TOKEN"; CLOUDFLARE_ACCOUNT_ID=""; fi
+  [[ -n "${MACLOUD_CF_ACCOUNT:-}" ]] && CLOUDFLARE_ACCOUNT_ID="$MACLOUD_CF_ACCOUNT"
+  CF_DOMAIN_HINT="$d"
+  [[ -n "$CLOUDFLARE_API_TOKEN" ]] || { jq -nc '{ok:false, error:"No Cloudflare API token"}'; return 0; }
+  if [[ -n "$d" ]] && ! valid_hostname "$d"; then jq -nc --arg d "$d" '{ok:false, error:("Not a valid domain: " + $d)}'; return 0; fi
+  local acct zone zid zname apex=false owner="" tunnels=false dns=false existing="" err zacct=""
+  if ! acct="$(cf_account 2>/tmp/macloud-cf.$$)"; then
+    err="$(sed 's/^.*!! *//' /tmp/macloud-cf.$$ | tail -1)"; rm -f /tmp/macloud-cf.$$
+    case "$err" in
+      *"Authentication error"*|*"Invalid API Token"*|*"Invalid request headers"*|*"Unauthorized"*)
+        err="Cloudflare rejected this API token (check it was copied completely and hasn't expired)" ;;
+    esac
+    jq -nc --arg e "${err:-token rejected}" '{ok:false, error:($e | sub("^Cloudflare: "; ""))}'; return 0
+  fi
+  rm -f /tmp/macloud-cf.$$
+  local tunnels_read=false dns_read=false
+  cf_api GET "/accounts/$acct/cfd_tunnel?per_page=1" >/dev/null 2>&1 && tunnels_read=true
+  $tunnels_read && cf_can_write "/accounts/$acct/cfd_tunnel" && tunnels=true
+  if [[ -n "$d" ]]; then
+    owner="$(domain_owner "$d" "${node:-}")"
+    if zone="$(cf_zone_lookup "$d" 2>/dev/null)"; then
+      zid="${zone%% *}"; zname="${zone#* }"; [[ "$zname" == "$d" ]] && apex=true
+      zacct="$( (cf_api GET "/zones/$zid" 2>/dev/null || true) | jq -r '.result.account.id // empty' 2>/dev/null || true)"
+      if a="$(cf_api GET "/zones/$zid/dns_records?name=$(qname "$d")" 2>/dev/null)"; then
+        dns_read=true
+        cf_can_write "/zones/$zid/dns_records" && dns=true
+        existing="$(jq -r '[.result[] | select(.type == "A" or .type == "AAAA" or .type == "CNAME") | .content | select(endswith(".cfargotunnel.com") | not)] | join(", ")' <<< "$a")"
+      fi
+    fi
+  fi
+  jq -nc --arg acct "$acct" --arg d "$d" --arg zone "${zname:-}" --argjson apex "$apex" --argjson tunnels "$tunnels" \
+    --argjson dns "$dns" --arg owner "$owner" --arg existing "$existing" --arg zacct "$zacct" \
+    --argjson tread "$tunnels_read" --argjson dread "$dns_read" '
+    {account_id:$acct, domain:$d, zone:$zone, apex:$apex, tunnels:$tunnels, dns:$dns, in_use_by:$owner, existing:$existing}
+    | .error = (if $zacct != "" and $zacct != $acct then ($d + " belongs to another Cloudflare account (" + $zacct + "), not " + $acct)
+                elif (.tunnels | not) and $tread then "The token can only read tunnels: edit it in Cloudflare and change Account › Cloudflare One Connector: cloudflared (or Cloudflare Tunnel) to Edit"
+                elif .tunnels | not then "The token needs Account › Cloudflare One Connector: cloudflared › Edit (older name: Cloudflare Tunnel) for account " + $acct
+                elif $d != "" and .zone == "" then ($d + " isn\u0027t a domain on this Cloudflare account (add it in Cloudflare first)")
+                elif $d != "" and (.dns | not) and $dread then "The token can only read DNS for " + .zone + ": change Zone › DNS to Edit"
+                elif $d != "" and (.dns | not) then "The token needs Zone › DNS › Edit for " + .zone
+                elif .in_use_by != "" then ($d + " is already the domain of " + .in_use_by)
+                else null end)
+    | .ok = (.error == null)'
+}
+
+# ==== VM details (the app's VM page) =========================================================
+# Short-lived SSH connection reuse: the app polls a VM every few seconds.
+ssh_fast_opts() { echo "-o ControlMaster=auto -o ControlPath=$STATE_DIR/ssh/cm-%C -o ControlPersist=60"; }
+
+vm_stats_remote() {   # python3 run as root on the VM: one JSON snapshot (stdin = this script)
+  cat <<'PY'
+import json, os, subprocess, sys, time, platform
+QUICK = os.environ.get("MACLOUD_QUICK") == "1"
+def read(p):
+    try:
+        with open(p) as f: return f.read()
+    except Exception: return ""
+def run(cmd, timeout=15):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except Exception as e:
+        return 127, "", str(e)
+def cpu_times():
+    v = [int(x) for x in read("/proc/stat").split("\n")[0].split()[1:]]
+    idle = v[3] + (v[4] if len(v) > 4 else 0)
+    return sum(v), idle
+def net():
+    rx = tx = 0
+    for line in read("/proc/net/dev").split("\n")[2:]:
+        if ":" not in line: continue
+        name, data = line.split(":", 1); name = name.strip()
+        if name == "lo" or name.startswith(("veth", "docker", "br-", "cni", "flannel")): continue
+        d = data.split(); rx += int(d[0]); tx += int(d[8])
+    return rx, tx
+def disk_io():
+    r = w = 0
+    for line in read("/proc/diskstats").split("\n"):
+        d = line.split()
+        if len(d) < 10: continue
+        n = d[2]
+        if n.startswith(("vd", "sd", "nvme", "xvd")) and not n[-1].isdigit() or (n.startswith("nvme") and "p" not in n[4:]):
+            r += int(d[5]) * 512; w += int(d[9]) * 512
+    return r, w
+t1, i1 = cpu_times(); n1 = net(); d1 = disk_io()
+time.sleep(1)
+t2, i2 = cpu_times(); n2 = net(); d2 = disk_io()
+mi = {}
+for line in read("/proc/meminfo").split("\n"):
+    if ":" in line:
+        k, v = line.split(":", 1); mi[k] = int(v.split()[0]) * 1024
+st = os.statvfs("/")
+osr = {}
+for line in read("/etc/os-release").split("\n"):
+    if "=" in line:
+        k, v = line.split("=", 1); osr[k] = v.strip('"')
+out = {
+    "time": int(time.time()),
+    "cpu_percent": round(100.0 * (1 - (i2 - i1) / max(1, t2 - t1)), 1),
+    "cores": os.cpu_count(),
+    "load": [round(x, 2) for x in os.getloadavg()],
+    "mem_total": mi.get("MemTotal", 0), "mem_available": mi.get("MemAvailable", 0),
+    "swap_total": mi.get("SwapTotal", 0), "swap_free": mi.get("SwapFree", 0),
+    "disk_total": st.f_blocks * st.f_frsize, "disk_free": st.f_bavail * st.f_frsize,
+    "net_rx_bps": max(0, n2[0] - n1[0]), "net_tx_bps": max(0, n2[1] - n1[1]),
+    "disk_read_bps": max(0, d2[0] - d1[0]), "disk_write_bps": max(0, d2[1] - d1[1]),
+    "uptime": int(float((read("/proc/uptime").split() or ["0"])[0])),
+    "os": osr.get("PRETTY_NAME", ""), "kernel": platform.release(),
+    "reboot_required": os.path.exists("/var/run/reboot-required"),
+}
+if not QUICK:
+    cs = []
+    rc, o, e = run(["docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}"])
+    if rc == 0:
+        stats = {}
+        rc2, o2, _ = run(["docker", "stats", "--no-stream", "--format", "{{json .}}"], timeout=25)
+        for line in o2.splitlines():
+            try:
+                x = json.loads(line); stats[x.get("Name")] = x
+            except Exception: pass
+        for line in o.splitlines():
+            try: c = json.loads(line)
+            except Exception: continue
+            labels = dict(kv.split("=", 1) for kv in (c.get("Labels") or "").split(",") if "=" in kv)
+            sx = stats.get(c.get("Names"), {})
+            cs.append({
+                "id": c.get("ID", "")[:12], "name": c.get("Names", ""), "image": c.get("Image", ""),
+                "state": c.get("State", ""), "status": c.get("Status", ""), "ports": c.get("Ports", ""),
+                "group": labels.get("com.docker.compose.project") or labels.get("coolify.name") or "",
+                "cpu": sx.get("CPUPerc", ""), "mem": sx.get("MemUsage", ""), "mem_percent": sx.get("MemPerc", ""),
+                "net": sx.get("NetIO", ""), "block": sx.get("BlockIO", ""), "pids": sx.get("PIDs", ""),
+            })
+        out["containers"] = cs
+    else:
+        out["containers"] = []
+        out["containers_error"] = (e or "docker isn't installed yet").strip()[:200]
+    svcs = []
+    rc, o, _ = run(["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain", "--no-pager"])
+    for line in o.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 4 or parts[1] != "loaded": continue
+        if parts[2] not in ("active", "failed", "activating", "reloading"): continue
+        svcs.append({"unit": parts[0], "active": parts[2], "sub": parts[3], "description": parts[4] if len(parts) > 4 else ""})
+    out["services"] = svcs
+    ports = []
+    rc, o, _ = run(["ss", "-ltnpH"])
+    for line in o.splitlines():
+        d = line.split()
+        if len(d) < 4: continue
+        proc = ""
+        if "users:((" in line:
+            proc = line.split('users:(("', 1)[1].split('"', 1)[0]
+        ports.append({"listen": d[3], "process": proc})
+    out["ports"] = ports
+print(json.dumps(out))
+PY
+}
+
+vm_history_remote() {   # python3 on the control VM: Prometheus range queries for one VM (args: node minutes)
+  cat <<'PY'
+import json, sys, time, urllib.parse, urllib.request
+node, minutes = sys.argv[1], int(sys.argv[2])
+end = int(time.time()); start = end - minutes * 60; step = max(15, minutes * 60 // 120)
+sel = 'job="vm-node",node="%s"' % node.replace('"', '')
+net = sel + ',device!~"lo|veth.*|docker.*|br-.*"'
+Q = {
+    "cpu": '100 * (1 - avg(rate(node_cpu_seconds_total{%s,mode="idle"}[2m])))' % sel,
+    "mem_used": 'node_memory_MemTotal_bytes{%s} - node_memory_MemAvailable_bytes{%s}' % (sel, sel),
+    "disk_used": 'max(node_filesystem_size_bytes{%s,mountpoint="/"} - node_filesystem_avail_bytes{%s,mountpoint="/"})' % (sel, sel),
+    "net_rx": 'sum(rate(node_network_receive_bytes_total{%s}[2m]))' % net,
+    "net_tx": 'sum(rate(node_network_transmit_bytes_total{%s}[2m]))' % net,
+    "load1": 'max(node_load1{%s})' % sel,
+}
+out = {"step": step, "start": start, "end": end}
+for k, q in Q.items():
+    url = "http://127.0.0.1:9090/api/v1/query_range?" + urllib.parse.urlencode({"query": q, "start": start, "end": end, "step": step})
+    try:
+        d = json.load(urllib.request.urlopen(url, timeout=10))
+        res = d.get("data", {}).get("result", [])
+        out[k] = [[int(float(t)), round(float(v), 3)] for t, v in (res[0]["values"] if res else [])]
+    except Exception as e:
+        out[k] = []; out["error"] = "Prometheus: %s" % e
+print(json.dumps(out))
+PY
+}
+
+cmd_vm_stats() {   # vm-stats <vm> [--quick] — JSON snapshot from inside the VM
+  local quick=0 ip out
+  [[ "${1:-}" == "--quick" ]] && quick=1
+  if [[ "$(vm_status)" != "started" ]]; then jq -nc --arg s "$(vm_status)" '{error: ("The VM is " + $s)}'; return 0; fi
+  ip="$(resolve_ip 2>/dev/null || true)"
+  [[ -n "$ip" ]] || { jq -nc '{error: "No IP address yet"}'; return 0; }
+  if out="$(vm_stats_remote | SSH_EXTRA="$(ssh_fast_opts)" ssh_ip "$ip" "sudo MACLOUD_QUICK=$quick python3 -" 2>&1)" && [[ "$out" == "{"* ]]; then
+    printf '%s\n' "$out" | tail -1
+  else
+    jq -nc --arg e "$(printf '%s' "$out" | tail -2 | tr '\n' ' ' | cut -c1-200)" '{error: ("Can'"'"'t read the VM: " + $e)}'
+  fi
+}
+
+cmd_vm_history() {   # vm-history <vm> [minutes] — metric history from Prometheus on the control VM
+  local minutes="${1:-60}" node="$VM_HOSTNAME" out
+  [[ "$minutes" =~ ^[0-9]+$ && "$minutes" -ge 5 && "$minutes" -le 10080 ]] || die "minutes: 5–10080"
+  [[ -n "$node" ]] || node="$VM_NAME"
+  if out="$(vm_history_remote | SSH_EXTRA="$(ssh_fast_opts)" ssh_control "python3 - $(printf '%q' "$node") $minutes" 2>&1)" && [[ "$out" == "{"* ]]; then
+    printf '%s\n' "$out" | tail -1
+  else
+    jq -nc --arg e "$(printf '%s' "$out" | tail -1 | cut -c1-200)" '{error: ("No history: " + $e)}'
+  fi
+}
+
+cmd_container() {   # container <vm> <container> start|stop|restart
+  local c="${1:-}" action="${2:-}"
+  [[ "$c" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "Bad container name '$c'"
+  case "$action" in start|stop|restart) ;; *) die "Usage: ./macloud container <vm> <container> start|stop|restart" ;; esac
+  log "docker $action $c on $VM_NAME"
+  ssh_vm "sudo docker $action $c" >/dev/null && ok "$c: ${action}ed" | sed 's/stoped/stopped/'
+}
+
+cmd_vm_logs() {   # vm-logs <vm> <system|provision|container:NAME|service:UNIT> [lines]
+  local src="${1:-system}" lines="${2:-200}" cmd
+  [[ "$lines" =~ ^[0-9]+$ && "$lines" -ge 1 && "$lines" -le 5000 ]] || die "lines: 1–5000"
+  case "$src" in
+    system)      cmd="sudo journalctl -n $lines --no-pager -o short-iso" ;;
+    provision)   cmd="sudo tail -n $lines /var/log/macloud-provision.log" ;;
+    container:*) local c="${src#container:}"
+                 [[ "$c" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "Bad container name"
+                 cmd="sudo docker logs --tail $lines --timestamps $c 2>&1" ;;
+    service:*)   local u="${src#service:}"
+                 [[ "$u" =~ ^[A-Za-z0-9@_.:-]+$ ]] || die "Bad service name"
+                 cmd="sudo journalctl -u $u -n $lines --no-pager -o short-iso" ;;
+    *) die "Log source: system, provision, container:<name> or service:<unit>" ;;
+  esac
+  SSH_EXTRA="$(ssh_fast_opts)" ssh_ip "$(resolve_ip)" "$cmd" | sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g'
+}
+
+usage() { sed -n '3,40p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; }
+
+# ---- main -------------------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -y|--yes)    ASSUME_YES=true; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    -c|--config) die "-c was removed: nodes are addressed by name now, e.g. ./macloud ssh cloud-node-01 (see ./macloud list)" ;;
+    *) break ;;
+  esac
+done
+CMD="${1:-}"; shift || true
+[[ -n "$CMD" ]] || { usage; exit 1; }
+load_config     # config.env only; node commands load their node below
+
+need_node() {   # need_node <cmd> <name> — load that node or explain
+  [[ -n "${2:-}" ]] || die "Usage: ./macloud $1 <name>   (nodes: $(all_node_names | tr '\n' ' '))"
+  load_node "$2"
+}
+
+case "$CMD" in
+  new-node)       cmd_new_node "$@" ;;
+  list|ls)        if [[ "${1:-}" == "--json" ]]; then cmd_overview | jq -c .nodes; else cmd_list; fi ;;
+  setup)          cmd_setup ;;
+  overview)       cmd_overview ;;
+  vm-stats)       need_node vm-stats "${1:-}"; shift; cmd_vm_stats "$@" ;;
+  vm-history)     need_node vm-history "${1:-}"; shift; cmd_vm_history "$@" ;;
+  vm-logs)        need_node vm-logs "${1:-}"; shift; cmd_vm_logs "$@" ;;
+  container)      need_node container "${1:-}"; shift; cmd_container "$@" ;;
+  set-config)     cmd_set_config "$@" ;;
+  cf-check)       cmd_cf_check "$@" ;;
+  version|--version) echo "macloud $MACLOUD_VERSION" ;;
+  destroy)        cmd_destroy "$@" ;;
+  status|info)    if [[ -z "${1:-}" ]]; then cmd_list; else need_node "$CMD" "$1"; require_utm; cmd_info; fi ;;
+  ssh)            need_node ssh "${1:-}"; shift; ssh_vm "$@" ;;
+  start)          need_node start "${1:-}"; require_utm; "$UTMCTL" start "$VM_NAME"; ok "$VM_NAME started" ;;
+  stop)           need_node stop "${1:-}"; require_utm; "$UTMCTL" stop "$VM_NAME" --request 2>/dev/null || "$UTMCTL" stop "$VM_NAME"; ok "stop requested for $VM_NAME" ;;
+  restart)        need_node restart "${1:-}"; require_utm; "$UTMCTL" stop "$VM_NAME" --request 2>/dev/null || "$UTMCTL" stop "$VM_NAME"; sleep 20; "$UTMCTL" start "$VM_NAME"; ok "$VM_NAME restarted" ;;
+  wait)           need_node wait "${1:-}"; cmd_wait ;;
+  doctor)         need_node doctor "${1:-}"; cmd_doctor ;;
+  logs)           need_node logs "${1:-}"; ssh_vm 'sudo tail -n 200 /var/log/macloud-provision.log' ;;
+  reprovision)    need_node reprovision "${1:-}"; cmd_reprovision ;;
+  ip)             need_node ip "${1:-}"; resolve_ip || die "IP not found" ;;
+  autostart)      need_node autostart "${1:-}"; shift; cmd_autostart "$@" ;;
+  render-seed)    need_node render-seed "${1:-}"; cmd_render_seed ;;
+  expose)         need_node expose "${1:-}"; shift; cmd_expose "$@" ;;
+  unexpose)       need_node unexpose "${1:-}"; shift; cmd_unexpose "$@" ;;
+  tunnel)         need_node tunnel "${1:-}"; cmd_tunnel ;;
+  domain)         need_node domain "${1:-}"; shift; cmd_domain "$@" ;;
+  public-admin)   cmd_public_admin "$@" ;;
+  ensure-running)
+    if [[ -n "${1:-}" ]]; then need_node ensure-running "$1"; cmd_ensure_running
+    else for n in $(all_node_names); do ( load_node "$n"; [[ -f "$HOME/Library/LaunchAgents/com.macloud.$n.plist" ]] && cmd_ensure_running ); done; fi ;;
+  coolify)        load_node "$CONTROL_NAME"; cmd_coolify "$@" ;;
+  monitor)        if [[ "${1:-}" == "host-agent" ]]; then cmd_monitor "$@"; else load_node "$CONTROL_NAME"; cmd_monitor "$@"; fi ;;
+  host-setup)     cmd_host_setup ;;
+  ips)            cmd_ips ;;
+  host-missing)   host_missing ;;
+  utm-metrics)    cmd_utm_metrics ;;
+  create)         die "'create' was replaced by: ./macloud new-node <name>" ;;
+  *) usage; die "Unknown command: $CMD" ;;
+esac

@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>macloud: your own cloud, on a Mac you already have</title>
+  <meta name="description" content="macloud turns a Mac into a small private cloud for your team. Each app gets its own space and web address, with a safe way in from the internet, without renting servers.">
+  <meta property="og:title" content="macloud: your own cloud, on a Mac you already have">
+  <meta property="og:description" content="Run your team's apps on a Mac you own. Each app gets its own space, its own web address and a safe way in from the internet.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="icon.png">
+  <link rel="preload" href="fonts/bricolage-grotesque-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/source-serif-4-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-head">
+    <a class="brand" href="#top" aria-label="macloud home">
+      <img src="icon.png" alt="" width="30" height="30">
+      <span>macloud</span>
+    </a>
+    <nav aria-label="Sections">
+      <a href="#how">How it works</a>
+      <a href="#inside">What's inside</a>
+      <a href="#fit">Is it for you?</a>
+      <a class="nav-cta" href="#start">Get started</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- ============ hero ============ -->
+    <section class="hero" id="top">
+      <div class="hero-copy">
+        <h1>Your own cloud, in a box on your desk.</h1>
+        <p class="lead">macloud turns a Mac into a small data centre for your team. Every app gets its own private space and its own web address, and the internet can reach it safely, without you renting servers or opening your office network.</p>
+        <div class="hero-actions">
+          <a class="btn primary" href="#start">Get started</a>
+          <a class="btn" href="#how">See how it works</a>
+        </div>
+        <p class="hero-note">Free to use, and it runs entirely on your own Mac. Works on Apple Silicon, best on a Mac Studio or Mac mini that stays on.</p>
+      </div>
+
+      <figure class="building" aria-labelledby="building-cap">
+        <svg id="building" viewBox="0 0 560 500" role="img" aria-labelledby="building-title building-desc">
+          <title id="building-title">A Mac drawn as an apartment building</title>
+          <desc id="building-desc">The Mac is shown cut open like a building. The top floor is the control room. The other rooms are virtual machines; lit rooms are running apps with their own web address. A single private path leads up to the internet.</desc>
+          <defs>
+            <linearGradient id="alu" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#E4E8ED"/>
+              <stop offset=".55" stop-color="#C9D0D8"/>
+              <stop offset="1" stop-color="#AEB7C2"/>
+            </linearGradient>
+            <linearGradient id="glow" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#FFE29A"/>
+              <stop offset="1" stop-color="#FFC94A"/>
+            </linearGradient>
+          </defs>
+
+          <!-- the internet -->
+          <g class="sky">
+            <path d="M392 92c-4-24 22-40 42-28 10-22 48-20 54 6 22-2 34 22 20 38H396c-14 0-18-10-4-16z" fill="#fff" stroke="#1A2230" stroke-width="2"/>
+            <text x="452" y="92" text-anchor="middle" class="svg-label">the internet</text>
+          </g>
+
+          <!-- the private path (Cloudflare Tunnel) -->
+          <path id="tunnel" d="M280 150 C 280 110, 330 104, 372 104 S 396 106, 398 106" fill="none" stroke="#2F62F5" stroke-width="3" stroke-dasharray="7 7" stroke-linecap="round"/>
+          <g transform="translate(316 112)">
+            <rect x="-11" y="-4" width="22" height="17" rx="3" fill="#2F62F5"/>
+            <path d="M-6 -4v-5a6 6 0 0 1 12 0v5" fill="none" stroke="#2F62F5" stroke-width="3"/>
+          </g>
+          <text x="232" y="128" text-anchor="end" class="svg-label">one private way in</text>
+
+          <!-- the box -->
+          <rect x="96" y="150" width="368" height="300" rx="34" fill="url(#alu)" stroke="#1A2230" stroke-width="2.5"/>
+          <rect x="116" y="170" width="328" height="244" rx="16" fill="#1A2230"/>
+          <!-- front of the box: a light, two ports -->
+          <circle cx="132" cy="432" r="4" fill="#1F9D6B"/>
+          <rect x="380" y="427" width="14" height="9" rx="2" fill="#7D8794"/>
+          <rect x="402" y="427" width="14" height="9" rx="2" fill="#7D8794"/>
+          <!-- desk -->
+          <line x1="40" y1="452" x2="520" y2="452" stroke="#1A2230" stroke-width="2.5" stroke-linecap="round"/>
+
+          <!-- rooms are drawn by main.js -->
+          <g id="rooms"></g>
+        </svg>
+        <figcaption id="building-cap">
+          <button class="btn primary small" id="add-room" type="button">Create a VM</button>
+          <span id="room-status" aria-live="polite">The control room is running. Try creating a VM.</span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- ============ what it replaces ============ -->
+    <section class="compare" aria-labelledby="compare-h">
+      <h2 id="compare-h">Renting servers vs running your own</h2>
+      <p class="section-lead">Most teams put internal tools, test sites and dashboards on servers rented by the month. macloud puts them on a Mac you own instead.</p>
+      <table>
+        <thead>
+          <tr><th scope="col"><span class="sr">Question</span></th><th scope="col">Rented cloud servers</th><th scope="col">macloud on your Mac</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">What you pay</th><td>A bill every month, growing with every app and database</td><td>The Mac, once, plus electricity and your internet connection</td></tr>
+          <tr><th scope="row">Where your data lives</th><td>In someone else's data centre</td><td>On a machine in your office or home</td></tr>
+          <tr><th scope="row">Adding another app</th><td>Another server, another bill</td><td>Another VM on the same Mac, in a few minutes</td></tr>
+          <tr><th scope="row">Who keeps it running</th><td>The provider handles power, cooling and backup lines</td><td>You do: the Mac needs power and internet to stay online</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ============ how it works (a real sequence) ============ -->
+    <section class="how" id="how" aria-labelledby="how-h">
+      <h2 id="how-h">How it works</h2>
+      <p class="section-lead">From a fresh Mac to an app on its own web address. The macloud app walks you through it.</p>
+      <ol class="steps">
+        <li>
+          <h3>Install the app</h3>
+          <p>It checks your Mac and installs what's missing. Setup then builds the control room: a VM that runs Coolify, which puts your apps online, and Grafana, which watches everything.</p>
+        </li>
+        <li>
+          <h3>Bring a domain</h3>
+          <p>Add your domain to Cloudflare (the free plan is enough) and paste in a Cloudflare key. macloud checks it before using it, and tells you exactly which permission is missing if something is off.</p>
+        </li>
+        <li>
+          <h3>Create a VM</h3>
+          <p>Pick a name, a domain like <em>shop.com</em>, and how much of the Mac it may use. macloud installs Ubuntu Linux and Docker, opens a private path to the internet, and hands the VM to Coolify.</p>
+        </li>
+        <li>
+          <h3>Deploy your app</h3>
+          <p>In Coolify, connect a GitHub repository or pick a ready-made app. Give it an address like <em>orders.shop.com</em> and it's online, with HTTPS, a moment later.</p>
+        </li>
+      </ol>
+    </section>
+
+    <!-- ============ what's inside: legend for the drawing ============ -->
+    <section class="inside" id="inside" aria-labelledby="inside-h">
+      <h2 id="inside-h">What's inside the building</h2>
+      <p class="section-lead">macloud ties together well-known open source tools. You don't need to know any of them to start, but here's what each one does.</p>
+      <dl class="legend">
+        <div>
+          <dt><span class="key key-room" aria-hidden="true"></span>The apartments: virtual machines</dt>
+          <dd>Each VM is a separate Ubuntu Linux computer living inside the Mac, with its own memory, disk and network address. One app crashing can't knock over another.</dd>
+        </div>
+        <div>
+          <dt><span class="key key-control" aria-hidden="true"></span>The control room: Coolify and Grafana</dt>
+          <dd>Coolify moves your apps in: it builds them from your code, restarts them if they crash, and sends each web address to the right app. Grafana is the meter room, with charts and alerts for every VM and for the Mac itself.</dd>
+        </div>
+        <div>
+          <dt><span class="key key-tunnel" aria-hidden="true"></span>The private entrance: Cloudflare Tunnel</dt>
+          <dd>Every VM gets its own front door on the internet, under its own domain. Visitors arrive through Cloudflare, which also provides the HTTPS padlock, so no ports are opened on your router and your office's address stays hidden.</dd>
+        </div>
+        <div>
+          <dt><span class="key key-desk" aria-hidden="true"></span>The front desk: the macloud app</dt>
+          <dd>One window for everything: how hard the Mac is working, what each VM uses, and buttons to create, start, stop or remove VMs. If a setup step fails, it says why and lets you retry.</dd>
+        </div>
+      </dl>
+    </section>
+
+    <!-- ============ fit ============ -->
+    <section class="fit" id="fit" aria-labelledby="fit-h">
+      <h2 id="fit-h">Is it right for you?</h2>
+      <div class="fit-cols">
+        <div>
+          <h3>A good fit for</h3>
+          <ul>
+            <li>Internal tools: admin panels, wikis, dashboards, CRMs</li>
+            <li>Test and staging copies of your website</li>
+            <li>Analytics databases such as ClickHouse that would be expensive to rent</li>
+            <li>Side projects and prototypes you want online today</li>
+            <li>Teams that want their data on hardware they own</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Not the right tool for</h3>
+          <ul>
+            <li>Services that must never go down: a single Mac has no backup power or second internet line unless you add them</li>
+            <li>Heavy public traffic from around the world</li>
+            <li>Running Windows apps</li>
+            <li>Anyone who can't keep a Mac switched on and connected</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ get started ============ -->
+    <section class="start" id="start" aria-labelledby="start-h">
+      <h2 id="start-h">Get started</h2>
+      <div class="start-grid">
+        <div>
+          <h3>You'll need</h3>
+          <ul class="needs">
+            <li>A Mac with Apple Silicon (M1 or newer) on macOS 13 or later. A Mac Studio or Mac mini with 32 GB of memory or more is ideal.</li>
+            <li><a href="https://brew.sh">Homebrew</a>, the standard Mac package manager. The app tells you if it's missing.</li>
+            <li>A domain on Cloudflare's free plan, if apps should be reachable from the internet.</li>
+            <li>About 30 minutes for the first setup, mostly waiting for downloads.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Download the app</h3>
+          <p>One disk image for Macs with Apple Silicon. Open it and drag macloud to Applications.</p>
+          <div class="dl-row">
+            <a class="btn primary" id="download-link" href="https://github.com/selvakumarEsra/macloud/releases/latest/download/macloud-macos-arm64.dmg" data-asset="macloud-macos-arm64.dmg">Download for Mac</a>
+            <a class="dl-alt" id="releases-link" href="https://github.com/selvakumarEsra/macloud/releases">All versions</a>
+          </div>
+          <div id="first-open">
+            <h4>Opening it the first time</h4>
+            <p>macloud isn't signed with an Apple Developer ID yet, so macOS stops it the first time.</p>
+            <ol class="first-open">
+              <li>Double-click macloud in Applications and choose Done when macOS warns you.</li>
+              <li>Open System Settings → Privacy &amp; Security, scroll down and click Open Anyway.</li>
+              <li>Confirm with your password. After that it opens normally.</li>
+            </ol>
+          </div>
+          <details class="from-source">
+            <summary>Or build it yourself</summary>
+            <p>Run this in Terminal from the downloaded source folder. It checks for the developer tools it needs and tells you how to install any that are missing.</p>
+            <pre class="code"><code>cd mac-private-cloud/app
+./build-mac.sh</code></pre>
+            <p class="after-code">The app opens when it's done and walks you through the rest. <a id="repo-link" href="https://github.com/selvakumarEsra/macloud">Source code</a></p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ questions ============ -->
+    <section class="faq" aria-labelledby="faq-h">
+      <h2 id="faq-h">Questions people ask</h2>
+      <details>
+        <summary>Is it safe to put my apps on the internet this way?</summary>
+        <p>Nothing on your network is opened up. Each VM makes its own outgoing, encrypted connection to Cloudflare, and visitors reach the app through that connection. Inside each VM a firewall allows only what's needed, and logins use keys rather than passwords.</p>
+      </details>
+      <details>
+        <summary>What happens if the power goes out?</summary>
+        <p>macloud sets the Mac to restart by itself after a power cut, and starts every VM again when you log in. Turn on automatic login in macOS settings and apps come back without anyone touching the Mac. While the power is out, they're offline.</p>
+      </details>
+      <details>
+        <summary>Can I add a second Mac later?</summary>
+        <p>Yes, with some setup. The control room on the first Mac can manage VMs on other Macs on the same network, so you can grow one machine at a time.</p>
+      </details>
+      <details>
+        <summary>Do I need to know Linux or Docker?</summary>
+        <p>No. The app handles setup, and Coolify gives you a web page for deploying apps. Everything is still regular Ubuntu and Docker underneath, so a developer can take over any time.</p>
+      </details>
+      <details>
+        <summary>What does it cost?</summary>
+        <p>macloud itself is free. Cloudflare's free plan covers the tunnels. Your costs are the Mac, its electricity and your internet connection.</p>
+      </details>
+    </section>
+  </main>
+
+  <footer class="site-foot">
+    <p>macloud runs on Ubuntu, Docker, Coolify, Cloudflare Tunnel, Prometheus and Grafana. It isn't affiliated with any of these projects, or with Apple.</p>
+  </footer>
+
+  <script src="main.js"></script>
+</body>
+</html>
