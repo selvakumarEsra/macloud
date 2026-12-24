@@ -688,6 +688,21 @@ fn start_job(app: AppHandle, state: AppState, kind: String, params: Option<JobPa
             };
             (vec![action, name.clone()], format!("{label} {name}"))
         }
+        "resize" => {
+            need_name()?;
+            if p.cpus.is_none() && p.memory_gb.is_none() && p.disk_gb.is_none() {
+                return Err("Nothing to change".into());
+            }
+            if p.cpus == Some(0) || p.memory_gb == Some(0) || p.disk_gb == Some(0) {
+                return Err("Sizes must be at least 1".into());
+            }
+            let mut a: Vec<String> = vec!["-y".into(), "resize".into(), name.clone()];
+            if let Some(c) = p.cpus { a.extend(["--cpus".into(), c.to_string()]); }
+            if let Some(m) = p.memory_gb { a.extend(["--memory".into(), m.to_string()]); }
+            if let Some(d) = p.disk_gb { a.extend(["--disk".into(), d.to_string()]); }
+            if p.force.unwrap_or(false) { a.push("--force".into()); }
+            (a, format!("Resizing {name}"))
+        }
         "container" => {
             need_name()?;
             let c = p.container.clone().unwrap_or_default();

@@ -22,7 +22,10 @@
 #
 # Per node  (./macloud <command> <name>)
 #   status | ssh [cmd] | start | stop | restart | wait | doctor | logs | reprovision | ip
+#   stop <name> --force    Power the VM off without waiting for the guest (unsaved data in the VM is lost)
 #   autostart <name> enable|disable
+#   resize <name> [--cpus n] [--memory GB] [--disk GB] [--force]
+#                          Change a VM's size. It is shut down and started again; a disk can only grow.
 #
 # Public access  (each VM: own Cloudflare Tunnel + own domain, e.g. app1.com and *.app1.com)
 #   domain <name> [new-domain] [--force]           show / change a VM's domain
@@ -44,7 +47,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
-MACLOUD_VERSION="2.0.0"
+MACLOUD_VERSION="2.1.0"
 # config.env and nodes/ live in MACLOUD_HOME (the macloud app sets it); default: next to this script
 CONF_DIR="${MACLOUD_HOME:-$SCRIPT_DIR}"
 CONFIG_FILE="$CONF_DIR/config.env"
@@ -923,6 +926,230 @@ EOF
       rm -f "$plist"; ok "Autostart disabled" ;;
     *) die "Usage: ./macloud autostart <name> enable|disable" ;;
   esac
+}
+
+wait_stopped() {   # wait_stopped <seconds> — until UTM reports the loaded VM stopped
+  local i
+  for i in $(seq "$1"); do
+    [[ "$(vm_status)" == "stopped" ]] && return 0
+    sleep 1
+  done
+  [[ "$(vm_status)" == "stopped" ]]
+}
+
+cmd_stop() {   # stop [--force] — ask the guest to shut down, or power it off without asking
+  local force=false a
+  for a in "$@"; do
+    case "$a" in
+      -f|--force) force=true ;;
+      *) die "Usage: ./macloud stop <name> [--force]" ;;
+    esac
+  done
+  require_utm
+  if [[ "$(vm_status)" == "stopped" ]]; then ok "$VM_NAME is already stopped"; return 0; fi
+  if $force; then
+    warn "Force stop: powering $VM_NAME off without a clean shutdown (unsaved data in the VM is lost)"
+    "$UTMCTL" stop "$VM_NAME" --force 2>/dev/null || true
+    if ! wait_stopped 30; then
+      warn "$VM_NAME is still $(vm_status): killing the VM process"
+      "$UTMCTL" stop "$VM_NAME" --kill 2>/dev/null || true
+      wait_stopped 15 || die "$VM_NAME did not stop (status: $(vm_status)). Stop it in UTM."
+    fi
+    ok "$VM_NAME force stopped"
+  else
+    "$UTMCTL" stop "$VM_NAME" --request 2>/dev/null || "$UTMCTL" stop "$VM_NAME"
+    ok "stop requested for $VM_NAME"
+    $GUI_MODE && return 0   # the app polls the state itself
+    if wait_stopped 60; then ok "$VM_NAME stopped"
+    else warn "$VM_NAME is still $(vm_status) after 60s. If it doesn't shut down: ./macloud stop $VM_NAME --force"; fi
+  fi
+  if [[ -f "$HOME/Library/LaunchAgents/com.macloud.$VM_NAME.plist" ]]; then
+    warn "Autostart is on: $VM_NAME is started again within 5 minutes. To keep it off: ./macloud autostart $VM_NAME disable"
+  fi
+}
+
+# ---- resize -----------------------------------------------------------------
+utm_bundle() { echo "$HOME/Library/Containers/com.utmapp.UTM/Data/Documents/${VM_NAME}.utm"; }
+
+vm_disk_file() {   # the loaded VM's main disk image in UTM's library (the seed image is tiny: take the biggest)
+  local d f best="" size bs=0
+  d="$(utm_bundle)/Data"
+  [[ -d "$d" ]] || return 1
+  if [[ -f "$d/disk.raw" ]]; then echo "$d/disk.raw"; return 0; fi
+  for f in "$d"/*.raw "$d"/*.img; do
+    [[ -f "$f" ]] || continue
+    size="$(stat -f %z "$f" 2>/dev/null || echo 0)"
+    if [[ "$size" -gt "$bs" ]]; then bs="$size"; best="$f"; fi
+  done
+  [[ -n "$best" ]] || return 1
+  echo "$best"
+}
+
+utm_hw() {   # "<cpu cores> <memory MiB>" as UTM has them now
+  osascript 2>/dev/null <<EOF
+tell application "UTM"
+  set c to configuration of virtual machine named "${VM_NAME}"
+  return ((cpu cores of c) as text) & " " & ((memory of c) as text)
+end tell
+EOF
+}
+
+utm_set_hw() {   # utm_set_hw <cpus> <memory MiB> — the VM must be stopped
+  osascript >/dev/null <<EOF
+tell application "UTM"
+  set vm to virtual machine named "${VM_NAME}"
+  set c to configuration of vm
+  set cpu cores of c to $1
+  set memory of c to $2
+  update configuration of vm with c
+end tell
+EOF
+}
+
+resize_save() {   # resize_save <cpus|""> <memory MiB|""> <disk GB|""> — remember the size in nodes/<name>.env (list, the app)
+  [[ -n "$1$2$3" ]] || return 0
+  local f; f="$(node_file "$VM_NAME")"
+  if [[ ! -f "$f" ]]; then
+    mkdir -p "$CONF_DIR/nodes"
+    printf '# %s — only what differs from ../config.env (everything else is inherited)\nVM_NAME="%s"\nROLE="%s"\n' "$VM_NAME" "$VM_NAME" "$ROLE" > "$f"
+    chmod 600 "$f"
+  fi
+  if [[ -n "$1" ]]; then set_node_var "$f" VM_CPUS "$1"; fi
+  if [[ -n "$2" ]]; then set_node_var "$f" VM_MEMORY_MB "$2"; fi
+  if [[ -n "$3" ]]; then set_node_var "$f" VM_DISK_GB "$3"; fi
+}
+
+cmd_resize() {   # ./macloud resize <name> [--cpus n] [--memory GB] [--disk GB] [--force]
+  local u="Usage: ./macloud resize <name> [--cpus n] [--memory GB] [--disk GB] [--force]"
+  local cpus="" mem="" disk="" force=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --cpus)     [[ $# -ge 2 ]] || die "$u"; cpus="$2"; shift 2 ;;
+      --cpus=*)   cpus="${1#*=}"; shift ;;
+      --memory)   [[ $# -ge 2 ]] || die "$u"; mem="$2"; shift 2 ;;
+      --memory=*) mem="${1#*=}"; shift ;;
+      --disk)     [[ $# -ge 2 ]] || die "$u"; disk="$2"; shift 2 ;;
+      --disk=*)   disk="${1#*=}"; shift ;;
+      -f|--force) force=true; shift ;;
+      *) die "$u" ;;
+    esac
+  done
+  [[ -n "$cpus$mem$disk" ]] || die "$u"
+  [[ -z "$cpus" || "$cpus" =~ ^[1-9][0-9]*$ ]] || die "--cpus must be a number, e.g. --cpus 8"
+  [[ -z "$mem"  || "$mem"  =~ ^[1-9][0-9]*$ ]] || die "--memory is in GB, e.g. --memory 32"
+  [[ -z "$disk" || "$disk" =~ ^[1-9][0-9]*$ ]] || die "--disk is in GB, e.g. --disk 500"
+  require_utm
+  vm_exists || die "$VM_NAME doesn't exist in UTM. See ./macloud list"
+
+  # what the VM has now (UTM is the truth; the config files are the fallback)
+  local hw cur_cpus cur_mem_mb
+  hw="$(utm_hw || true)"
+  cur_cpus="${hw%% *}"; cur_mem_mb="${hw##* }"
+  [[ "$cur_cpus" =~ ^[1-9][0-9]*$ ]] || cur_cpus="$VM_CPUS"
+  [[ "$cur_mem_mb" =~ ^[1-9][0-9]*$ ]] || cur_mem_mb="$VM_MEMORY_MB"
+  local new_cpus="${cpus:-$cur_cpus}" new_mem_mb="$cur_mem_mb"
+  if [[ -n "$mem" ]]; then new_mem_mb=$((mem * 1024)); fi
+
+  local host_cpus host_mem_mb
+  host_cpus="$(sysctl -n hw.ncpu 2>/dev/null || echo 0)"
+  host_mem_mb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))
+  if [[ -n "$cpus" && "$host_cpus" -gt 0 && "$cpus" -gt "$host_cpus" ]]; then
+    die "--cpus $cpus is more than this Mac has ($host_cpus cores)"
+  fi
+  if [[ -n "$mem" && "$host_mem_mb" -gt 0 && "$new_mem_mb" -ge "$host_mem_mb" ]]; then
+    die "--memory $mem GB doesn't fit: this Mac has $((host_mem_mb / 1024)) GB in total"
+  fi
+
+  local dfile="" cur_disk_gb=0 bytes want_disk="$disk"
+  if [[ -n "$disk" ]]; then
+    command -v qemu-img >/dev/null || die "qemu-img missing. Run: ./macloud host-setup"
+    dfile="$(vm_disk_file || true)"
+    [[ -n "$dfile" ]] || die "Can't find $VM_NAME's disk image in $(utm_bundle)/Data"
+    bytes="$(stat -f %z "$dfile" 2>/dev/null || echo 0)"
+    cur_disk_gb=$(( (bytes + 1073741823) / 1073741824 ))
+    if [[ "$disk" -lt "$cur_disk_gb" ]]; then
+      die "The disk is $cur_disk_gb GB now. A disk can only grow: shrinking would destroy data."
+    fi
+    if [[ "$disk" -eq "$cur_disk_gb" ]]; then disk=""; fi
+  fi
+
+  # what nodes/<name>.env should say afterwards (also when only the saved value was out of date)
+  local save_cpus="" save_mem="" save_disk=""
+  if [[ -n "$cpus" && "$new_cpus" != "$VM_CPUS" ]]; then save_cpus="$new_cpus"; fi
+  if [[ -n "$mem" && "$new_mem_mb" != "$VM_MEMORY_MB" ]]; then save_mem="$new_mem_mb"; fi
+  if [[ -n "$want_disk" && "$want_disk" != "$VM_DISK_GB" ]]; then save_disk="$want_disk"; fi
+
+  local ch_hw=false
+  if [[ "$new_cpus" != "$cur_cpus" || "$new_mem_mb" != "$cur_mem_mb" ]]; then ch_hw=true; fi
+  if ! $ch_hw && [[ -z "$disk" ]]; then
+    resize_save "$save_cpus" "$save_mem" "$save_disk"
+    ok "$VM_NAME already has that size: nothing to change"; return 0
+  fi
+
+  log "Resize $VM_NAME"
+  if [[ "$new_cpus" != "$cur_cpus" ]]; then echo "    CPUs:    $cur_cpus → $new_cpus"; fi
+  if [[ "$new_mem_mb" != "$cur_mem_mb" ]]; then echo "    Memory:  $((cur_mem_mb / 1024)) GB → $((new_mem_mb / 1024)) GB"; fi
+  if [[ -n "$disk" ]]; then echo "    Disk:    $cur_disk_gb GB → $disk GB   (cannot be made smaller again)"; fi
+  local was_running=false
+  if [[ "$(vm_status)" != "stopped" ]]; then was_running=true; fi
+  if $was_running; then
+    confirm "$VM_NAME is running: shut it down, resize, and start it again?" || die "Cancelled (use -y to skip this question)"
+  else
+    confirm "Resize $VM_NAME now?" || die "Cancelled (use -y to skip this question)"
+  fi
+
+  # autostart would start the VM again in the middle of the resize: off until we're done
+  RESIZE_AUTOSTART=""
+  if [[ -f "$HOME/Library/LaunchAgents/com.macloud.$VM_NAME.plist" ]]; then
+    RESIZE_AUTOSTART=1
+    trap 'if [[ -n "${RESIZE_AUTOSTART:-}" ]]; then cmd_autostart enable >/dev/null 2>&1 || true; fi' EXIT
+    cmd_autostart disable >/dev/null
+  fi
+
+  if $was_running; then
+    log "Shutting $VM_NAME down"
+    "$UTMCTL" stop "$VM_NAME" --request 2>/dev/null || "$UTMCTL" stop "$VM_NAME" 2>/dev/null || true
+    if ! wait_stopped 120; then
+      $force || die "$VM_NAME didn't shut down within 2 minutes (status: $(vm_status)). Nothing was changed. To power it off without waiting: add --force"
+      cmd_stop --force
+    fi
+    ok "$VM_NAME stopped"
+  fi
+
+  if $ch_hw; then
+    utm_set_hw "$new_cpus" "$new_mem_mb" || die "UTM refused the new CPU/memory settings. Nothing else was changed."
+    hw="$(utm_hw || true)"
+    [[ "$hw" == "$new_cpus $new_mem_mb" ]] || warn "UTM reports '$hw' after the change (expected '$new_cpus $new_mem_mb'): check the VM's settings in UTM"
+    ok "CPU/memory: $new_cpus cores, $((new_mem_mb / 1024)) GB"
+  fi
+  if [[ -n "$disk" ]]; then
+    qemu-img resize -f raw "$dfile" "${disk}G" >/dev/null \
+      || die "Couldn't resize $dfile. If macOS blocked it, allow your terminal (or the macloud app) under System Settings → Privacy & Security → Full Disk Access, then run this again."
+    ok "Disk: $disk GB"
+  fi
+
+  resize_save "$save_cpus" "$save_mem" "$save_disk"
+
+  if $was_running; then
+    log "Starting $VM_NAME"
+    "$UTMCTL" start "$VM_NAME"
+    if wait_ssh 240; then
+      if [[ -n "$disk" ]]; then
+        # cloud-init grows the root partition at boot; run it once more in case this image doesn't
+        ssh_vm 'sudo cloud-init single --name growpart --frequency always >/dev/null 2>&1; sudo cloud-init single --name resizefs --frequency always >/dev/null 2>&1; df -h / | tail -1' </dev/null \
+          | awk '{print "    root filesystem: " $2 " total, " $4 " free"}' || true
+      fi
+      ok "$VM_NAME is back up"
+    else
+      warn "$VM_NAME was started but doesn't answer on SSH yet. Check: ./macloud doctor $VM_NAME"
+    fi
+  else
+    ok "$VM_NAME is stopped: the new size applies when it starts (./macloud start $VM_NAME)"
+  fi
+  if [[ -n "$RESIZE_AUTOSTART" ]]; then
+    RESIZE_AUTOSTART=""
+    cmd_autostart enable >/dev/null 2>&1 || warn "Couldn't turn autostart back on: ./macloud autostart $VM_NAME enable"
+  fi
 }
 
 cmd_ensure_running() {
@@ -2925,7 +3152,7 @@ cmd_vm_logs() {   # vm-logs <vm> <system|provision|container:NAME|service:UNIT> 
   SSH_EXTRA="$(ssh_fast_opts)" ssh_ip "$(resolve_ip)" "$cmd" | sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g'
 }
 
-usage() { sed -n '3,40p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,43p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; }
 
 # ---- main -------------------------------------------------------------------
 while [[ $# -gt 0 ]]; do
@@ -2961,7 +3188,8 @@ case "$CMD" in
   status|info)    if [[ -z "${1:-}" ]]; then cmd_list; else need_node "$CMD" "$1"; require_utm; cmd_info; fi ;;
   ssh)            need_node ssh "${1:-}"; shift; ssh_vm "$@" ;;
   start)          need_node start "${1:-}"; require_utm; "$UTMCTL" start "$VM_NAME"; ok "$VM_NAME started" ;;
-  stop)           need_node stop "${1:-}"; require_utm; "$UTMCTL" stop "$VM_NAME" --request 2>/dev/null || "$UTMCTL" stop "$VM_NAME"; ok "stop requested for $VM_NAME" ;;
+  stop)           need_node stop "${1:-}"; shift; cmd_stop "$@" ;;
+  resize)         need_node resize "${1:-}"; shift; cmd_resize "$@" ;;
   restart)        need_node restart "${1:-}"; require_utm; "$UTMCTL" stop "$VM_NAME" --request 2>/dev/null || "$UTMCTL" stop "$VM_NAME"; sleep 20; "$UTMCTL" start "$VM_NAME"; ok "$VM_NAME restarted" ;;
   wait)           need_node wait "${1:-}"; cmd_wait ;;
   doctor)         need_node doctor "${1:-}"; cmd_doctor ;;

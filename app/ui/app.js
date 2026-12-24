@@ -587,6 +587,7 @@ function menuHTML(n) {
     <button data-act="ssh" data-vm="${esc(n.name)}">Open SSH in Terminal</button>
     <hr>
     <button data-act="domain-dialog" data-vm="${esc(n.name)}">${n.domain ? 'Change domain…' : 'Set domain…'}</button>
+    <button data-act="resize-dialog" data-vm="${esc(n.name)}">Resize…</button>
     <button data-act="capture" data-what="tunnel" data-vm="${esc(n.name)}">Tunnel and hostnames</button>
     ${isCtl && n.domain ? '<button data-act="public-dialog">Public dashboards…</button>' : ''}
     <button data-act="vm" data-vm="${esc(n.name)}" data-action="reprovision">Re-run provisioning</button>
@@ -709,7 +710,7 @@ function renderModal(soft = false) {
   const stick = !logEl || logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
   const html = {
     create: modalCreate, job: modalJob, text: modalText, destroy: modalDestroy, 'coolify-add': modalCoolifyAdd, public: modalPublic, domain: modalDomain,
-    coolify: modalCoolify, jobs: modalJobs, settings: modalSettings,
+    coolify: modalCoolify, jobs: modalJobs, settings: modalSettings, resize: modalResize,
   }[m.type]();
   if (soft && root.firstChild && m.type !== 'job' && !(m.type === 'create' && m.jobId)) return;
   root.innerHTML = `<div class="overlay" data-act="overlay">${html}</div>`;
@@ -762,6 +763,26 @@ function modalCreate() {
     ${memWarn ? `<div class="callout warn" style="margin-top:8px">That's more memory than is free. The Mac will swap and every VM slows down.</div>` : ''}
     <div class="callout" style="margin-top:12px">Installs Ubuntu 26.04, Docker, the Cloudflare Tunnel connector and monitoring agents, then adds the VM to Coolify and Grafana. About 5–10 minutes.</div>
   </div><footer><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="m-create">Create VM</button></footer></div>`;
+}
+
+function modalResize() {
+  const m = S.modal; const cap = capacity();
+  const n = (S.ov?.nodes || []).find((x) => x.name === m.vm);
+  const running = n && n.state !== 'stopped';
+  const changed = m.cpus !== m.cpus0 || m.memory !== m.memory0 || m.disk !== m.disk0;
+  const memMax = Math.max(m.memory0, 2, cap.totalGB - MAC_RESERVE_GB);
+  const diskMax = Math.max(m.disk0, Math.min(4000, m.disk0 + cap.diskFreeGB));
+  const memWarn = m.memory - m.memory0 > cap.freeGB;
+  return `<div class="dialog"><header><h2>Resize ${esc(m.vm)}</h2></header><div class="body">
+    <div class="size-row"><span>CPU</span><input type="range" min="1" max="${Math.max(cap.cores, m.cpus0)}" data-mbind="cpus" value="${m.cpus}"><output>${m.cpus} vCPU</output></div>
+    <div class="size-row"><span>Memory</span><input type="range" min="1" max="${memMax}" data-mbind="memory" value="${m.memory}"><output>${m.memory} GB</output></div>
+    <div class="size-row"><span>Disk</span><input type="range" min="${m.disk0}" max="${diskMax}" step="10" data-mbind="disk" value="${m.disk}"><output>${m.disk} GB</output></div>
+    <p class="hint">Now: ${m.cpus0} vCPU · ${m.memory0} GB RAM · ${m.disk0} GB disk. A disk can only grow, and it can't be made smaller again.</p>
+    ${memWarn ? `<div class="callout warn" style="margin-top:8px">That's more memory than is free. The Mac will swap and every VM slows down.</div>` : ''}
+    ${running ? `<div class="callout" style="margin-top:12px">${esc(m.vm)} is shut down for the resize and started again. Its apps are offline for a few minutes.</div>
+      <label class="check" style="display:flex;gap:8px;align-items:center;margin-top:12px"><input type="checkbox" data-mbind="force" ${m.force ? 'checked' : ''}><span>If it doesn't shut down within 2 minutes, power it off (unsaved data in the VM is lost)</span></label>`
+      : `<div class="callout" style="margin-top:12px">${esc(m.vm)} is stopped: the new size applies when it starts.</div>`}
+  </div><footer><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="m-resize" ${changed ? '' : 'disabled'}>Resize</button></footer></div>`;
 }
 
 function modalJob() {
@@ -1061,6 +1082,25 @@ const ACT = {
     closeModal(); openModal({ type: 'job', id });
   },
 
+  // ---- resize VM
+  'resize-dialog': (d) => {
+    const n = (S.ov?.nodes || []).find((x) => x.name === d.vm); if (!n) return;
+    const cpus = n.cpus, memory = Math.round(n.memory_mb / 1024), disk = n.disk_gb;
+    openModal({ type: 'resize', vm: n.name, cpus, memory, disk, cpus0: cpus, memory0: memory, disk0: disk, force: false });
+  },
+  'm-resize': async () => {
+    const m = S.modal;
+    if (m.cpus === m.cpus0 && m.memory === m.memory0 && m.disk === m.disk0) return;
+    closeModal();
+    // send only what was changed: the recorded sizes can differ from the VM's real ones
+    const p = { name: m.vm, force: !!m.force };
+    if (m.cpus !== m.cpus0) p.cpus = +m.cpus;
+    if (m.memory !== m.memory0) p.memory_gb = +m.memory;
+    if (m.disk !== m.disk0) p.disk_gb = +m.disk;
+    let id; try { id = await startJob('resize', p); } catch { return; }
+    openModal({ type: 'job', id });
+  },
+
   // ---- create VM
   'create-dialog': () => {
     const cap = capacity();
@@ -1154,7 +1194,7 @@ document.addEventListener('input', (e) => {
 });
 document.addEventListener('change', (e) => {
   // re-render after a range drag ends (memory warning)
-  if (e.target.type === 'range' && S.modal?.type === 'create') renderModal();
+  if (e.target.type === 'range' && (S.modal?.type === 'create' || S.modal?.type === 'resize')) renderModal();
 });
 document.addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.classList?.contains('clickable') && e.target.dataset.act) {

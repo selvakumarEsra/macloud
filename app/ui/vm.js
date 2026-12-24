@@ -148,7 +148,7 @@ function vmRenderParts() {
       <h1>${esc(n.name)}</h1>${pillHTML(n)}${n.role === 'controller' ? '<span class="pill plain">control VM</span>' : ''}
     </div>
     <div class="vm-sub">${domainHTML(n)}<span class="mono selectable">${esc(n.ip || '')}</span>
-      <span>${n.cpus} vCPU · ${(n.memory_mb / 1024).toFixed(0)} GB RAM · ${n.disk_gb} GB disk</span></div>`;
+      <span>${n.cpus} vCPU · ${(n.memory_mb / 1024).toFixed(0)} GB RAM · ${n.disk_gb} GB disk · <a data-act="resize-dialog" data-vm="${esc(n.name)}">resize</a></span></div>`;
 
   const j = runningJob(n.name);
   $('#vm-banner').innerHTML = (j ? `<div class="jobbox card" data-act="job" data-id="${esc(j.id)}" style="margin-top:14px">${progressHTML(j, true)}</div>` : setupFailedBox(n))

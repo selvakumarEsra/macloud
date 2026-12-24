@@ -144,6 +144,8 @@ Then do the manual steps `host-setup` printed (automatic login, Ethernet, UPS).
 ./macloud wait cloud-node-01           # watch setup progress (reattach after Ctrl-C)
 ./macloud doctor cloud-node-01         # why isn't it reachable?
 ./macloud stop | start | restart cloud-node-01
+./macloud stop cloud-node-01 --force   # power off without waiting for the guest (unsaved data in the VM is lost)
+./macloud resize cloud-node-01 --cpus 12 --memory 64 --disk 750   # any of the three; shuts down, resizes, starts again (disk only grows)
 ./macloud logs cloud-node-01           # provisioning log
 ./macloud vm-stats cloud-node-01       # live usage, containers, services, ports (JSON)
 ./macloud vm-logs cloud-node-01 container:web 200   # also system | provision | service:<unit>
