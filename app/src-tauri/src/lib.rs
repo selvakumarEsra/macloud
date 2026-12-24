@@ -526,6 +526,21 @@ async fn vm_stats(app: AppHandle, name: String, quick: Option<bool>) -> Result<V
     .map_err(|e| e.to_string())?
 }
 
+/// The size a VM really has in UTM: {cpus, memory_mb, disk_gb}, null where it couldn't be read.
+#[tauri::command]
+async fn vm_size(app: AppHandle, name: String) -> Result<Value, String> {
+    if !valid_name(&name) {
+        return Err("bad VM name".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<App>();
+        let (_, out, err) = state.run_capture(&["vm-size".into(), name], &[], None)?;
+        serde_json::from_str::<Value>(out.trim().lines().last().unwrap_or("")).map_err(|_| last_error(&err, &out))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Metric history for a VM from Prometheus on the control VM.
 #[tauri::command]
 async fn vm_history(app: AppHandle, name: String, minutes: u32) -> Result<Value, String> {
@@ -682,11 +697,17 @@ fn start_job(app: AppHandle, state: AppState, kind: String, params: Option<JobPa
                 "start" => "Starting",
                 "stop" => "Stopping",
                 "restart" => "Restarting",
+                "force-stop" => "Force stopping",
                 "reprovision" => "Re-provisioning",
                 "wait" => "Watching",
                 _ => return Err(format!("unknown action {action}")),
             };
-            (vec![action, name.clone()], format!("{label} {name}"))
+            let args = if action == "force-stop" {
+                vec!["stop".into(), name.clone(), "--force".into()]
+            } else {
+                vec![action, name.clone()]
+            };
+            (args, format!("{label} {name}"))
         }
         "resize" => {
             need_name()?;
@@ -979,6 +1000,7 @@ pub fn run() {
             save_config,
             capture,
             vm_stats,
+            vm_size,
             vm_history,
             vm_logs,
             coolify_servers,

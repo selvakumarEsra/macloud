@@ -584,6 +584,7 @@ function menuHTML(n) {
   return `<div class="menu">
     ${started ? `<button data-act="vm" data-vm="${esc(n.name)}" data-action="restart">Restart</button><button data-act="vm" data-vm="${esc(n.name)}" data-action="stop">Stop</button>`
       : `<button data-act="vm" data-vm="${esc(n.name)}" data-action="start">Start</button>`}
+    ${['stopped', 'not created'].includes(n.state) ? '' : `<button class="danger" data-act="force-stop-dialog" data-vm="${esc(n.name)}">Force stop…</button>`}
     <button data-act="ssh" data-vm="${esc(n.name)}">Open SSH in Terminal</button>
     <hr>
     <button data-act="domain-dialog" data-vm="${esc(n.name)}">${n.domain ? 'Change domain…' : 'Set domain…'}</button>
@@ -710,7 +711,7 @@ function renderModal(soft = false) {
   const stick = !logEl || logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
   const html = {
     create: modalCreate, job: modalJob, text: modalText, destroy: modalDestroy, 'coolify-add': modalCoolifyAdd, public: modalPublic, domain: modalDomain,
-    coolify: modalCoolify, jobs: modalJobs, settings: modalSettings, resize: modalResize,
+    coolify: modalCoolify, jobs: modalJobs, settings: modalSettings, resize: modalResize, 'force-stop': modalForceStop,
   }[m.type]();
   if (soft && root.firstChild && m.type !== 'job' && !(m.type === 'create' && m.jobId)) return;
   root.innerHTML = `<div class="overlay" data-act="overlay">${html}</div>`;
@@ -765,8 +766,19 @@ function modalCreate() {
   </div><footer><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="m-create">Create VM</button></footer></div>`;
 }
 
+function modalForceStop() {
+  const m = S.modal;
+  const n = (S.ov?.nodes || []).find((x) => x.name === m.vm);
+  return `<div class="dialog"><header><h2>Force stop ${esc(m.vm)}?</h2></header><div class="body">
+    <p>This powers the VM off at once, like pulling the plug. <b>Anything its apps haven't saved is lost</b>, and databases may need to recover. Use it only if Stop doesn't work.</p>
+    ${n?.autostart ? `<div class="callout" style="margin-top:12px">Autostart is on, so ${esc(m.vm)} starts again within 5 minutes.</div>` : ''}
+  </div><footer><button class="btn" data-act="close">Cancel</button><button class="btn danger solid" data-act="m-force-stop">Force stop</button></footer></div>`;
+}
+
 function modalResize() {
   const m = S.modal; const cap = capacity();
+  if (m.busy) return `<div class="dialog"><header><h2>Resize ${esc(m.vm)}</h2></header><div class="body"><div class="spinner"></div><p class="hint">Reading the VM's current size from UTM…</p></div>
+    <footer><button class="btn" data-act="close">Cancel</button></footer></div>`;
   const n = (S.ov?.nodes || []).find((x) => x.name === m.vm);
   const running = n && n.state !== 'stopped';
   const changed = m.cpus !== m.cpus0 || m.memory !== m.memory0 || m.disk !== m.disk0;
@@ -778,6 +790,7 @@ function modalResize() {
     <div class="size-row"><span>Memory</span><input type="range" min="1" max="${memMax}" data-mbind="memory" value="${m.memory}"><output>${m.memory} GB</output></div>
     <div class="size-row"><span>Disk</span><input type="range" min="${m.disk0}" max="${diskMax}" step="10" data-mbind="disk" value="${m.disk}"><output>${m.disk} GB</output></div>
     <p class="hint">Now: ${m.cpus0} vCPU · ${m.memory0} GB RAM · ${m.disk0} GB disk. A disk can only grow, and it can't be made smaller again.</p>
+    ${m.unread ? `<div class="callout warn" style="margin-top:8px">Couldn't read ${esc(m.unread)} from UTM. Showing the size macloud has saved, which may be out of date.</div>` : ''}
     ${memWarn ? `<div class="callout warn" style="margin-top:8px">That's more memory than is free. The Mac will swap and every VM slows down.</div>` : ''}
     ${running ? `<div class="callout" style="margin-top:12px">${esc(m.vm)} is shut down for the resize and started again. Its apps are offline for a few minutes.</div>
       <label class="check" style="display:flex;gap:8px;align-items:center;margin-top:12px"><input type="checkbox" data-mbind="force" ${m.force ? 'checked' : ''}><span>If it doesn't shut down within 2 minutes, power it off (unsaved data in the VM is lost)</span></label>`
@@ -1083,10 +1096,24 @@ const ACT = {
   },
 
   // ---- resize VM
-  'resize-dialog': (d) => {
+  'force-stop-dialog': (d) => openModal({ type: 'force-stop', vm: d.vm }),
+  'm-force-stop': async () => {
+    const { vm } = S.modal; closeModal();
+    let id; try { id = await startJob('vm', { name: vm, action: 'force-stop' }); } catch { return; }
+    openModal({ type: 'job', id });
+  },
+  'resize-dialog': async (d) => {
     const n = (S.ov?.nodes || []).find((x) => x.name === d.vm); if (!n) return;
-    const cpus = n.cpus, memory = Math.round(n.memory_mb / 1024), disk = n.disk_gb;
-    openModal({ type: 'resize', vm: n.name, cpus, memory, disk, cpus0: cpus, memory0: memory, disk0: disk, force: false });
+    const m = { type: 'resize', vm: n.name, busy: true, force: false };
+    openModal(m);
+    // start from the VM's real size in UTM; the saved one can be out of date
+    let r = {}; try { r = await invoke('vm_size', { name: n.name }) || {}; } catch { /* use the saved size */ }
+    if (S.modal !== m) return;   // closed meanwhile
+    m.cpus = m.cpus0 = r.cpus || n.cpus;
+    m.memory = m.memory0 = Math.round((r.memory_mb || n.memory_mb) / 1024);
+    m.disk = m.disk0 = r.disk_gb || n.disk_gb;
+    m.unread = [!r.cpus && 'CPU', !r.memory_mb && 'memory', !r.disk_gb && 'disk'].filter(Boolean).join(', ');
+    m.busy = false; renderModal();
   },
   'm-resize': async () => {
     const m = S.modal;

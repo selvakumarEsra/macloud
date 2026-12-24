@@ -1006,6 +1006,26 @@ end tell
 EOF
 }
 
+vm_disk_gb() {   # size of the loaded VM's main disk, in GB (nothing if it can't be read)
+  local f bytes
+  f="$(vm_disk_file)" || return 1
+  bytes="$(stat -f %z "$f" 2>/dev/null)" || return 1
+  [[ "$bytes" =~ ^[1-9][0-9]*$ ]] || return 1
+  echo $(( (bytes + 1073741823) / 1073741824 ))
+}
+
+cmd_vm_size() {   # JSON for the app: the size the VM really has in UTM (null = couldn't be read)
+  require_utm
+  vm_exists || die "$VM_NAME doesn't exist in UTM"
+  local hw c m d
+  hw="$(with_timeout 20 osascript -e "tell application \"UTM\"" -e "set c to configuration of virtual machine named \"$VM_NAME\"" \
+    -e 'return ((cpu cores of c) as text) & " " & ((memory of c) as text)' -e 'end tell' 2>/dev/null || true)"
+  c="${hw%% *}"; m="${hw##* }"; d="$(vm_disk_gb || true)"
+  [[ "$c" =~ ^[1-9][0-9]*$ ]] || c=null
+  [[ "$m" =~ ^[1-9][0-9]*$ ]] || m=null
+  jq -nc --argjson c "$c" --argjson m "$m" --argjson d "${d:-null}" '{cpus:$c, memory_mb:$m, disk_gb:$d}'
+}
+
 resize_save() {   # resize_save <cpus|""> <memory MiB|""> <disk GB|""> — remember the size in nodes/<name>.env (list, the app)
   [[ -n "$1$2$3" ]] || return 0
   local f; f="$(node_file "$VM_NAME")"
@@ -1075,8 +1095,9 @@ cmd_resize() {   # ./macloud resize <name> [--cpus n] [--memory GB] [--disk GB] 
 
   # what nodes/<name>.env should say afterwards (also when only the saved value was out of date)
   local save_cpus="" save_mem="" save_disk=""
-  if [[ -n "$cpus" && "$new_cpus" != "$VM_CPUS" ]]; then save_cpus="$new_cpus"; fi
-  if [[ -n "$mem" && "$new_mem_mb" != "$VM_MEMORY_MB" ]]; then save_mem="$new_mem_mb"; fi
+  if [[ "$new_cpus" != "$VM_CPUS" ]]; then save_cpus="$new_cpus"; fi
+  if [[ "$new_mem_mb" != "$VM_MEMORY_MB" ]]; then save_mem="$new_mem_mb"; fi
+  if [[ -z "$want_disk" ]]; then want_disk="$(vm_disk_gb || true)"; fi
   if [[ -n "$want_disk" && "$want_disk" != "$VM_DISK_GB" ]]; then save_disk="$want_disk"; fi
 
   local ch_hw=false
@@ -3177,6 +3198,7 @@ case "$CMD" in
   list|ls)        if [[ "${1:-}" == "--json" ]]; then cmd_overview | jq -c .nodes; else cmd_list; fi ;;
   setup)          cmd_setup ;;
   overview)       cmd_overview ;;
+  vm-size)        need_node vm-size "${1:-}"; cmd_vm_size ;;
   vm-stats)       need_node vm-stats "${1:-}"; shift; cmd_vm_stats "$@" ;;
   vm-history)     need_node vm-history "${1:-}"; shift; cmd_vm_history "$@" ;;
   vm-logs)        need_node vm-logs "${1:-}"; shift; cmd_vm_logs "$@" ;;
